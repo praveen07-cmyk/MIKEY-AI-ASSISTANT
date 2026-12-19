@@ -1,0 +1,70 @@
+# MIKEY AI ASSISTANT — files that never belong in the repository
+
+# Secrets, API keys, tokens, and certificates
+config/api_keys.json
+config/api_keys.json.*
+config/certs/
+config/whatsapp_web/
+**/token*.json
+**/client_secret*.json
+*credentials*.json
+*.pem
+*.key
+*.pfx
+*.p12
+.env
+.env.*
+
+# Owner-only security vault and biometric data
+config/owner_security.enc
+config/owner_security.salt
+config/.owner_key.bin
+config/owner_voice*
+config/owner_face*
+
+# Cached runtime and browser profile data
+config/.web3d_cache/
+config/gesture_models/
+config/wake_models/
+
+# Personal data and dev hub caches
+memory/long_term.json
+memory/*.db
+memory/*.sqlite*
+.mikey_dev/
+.kilo/
+
+# Frontend and Node build artifacts
+node_modules/
+avatar_3d/node_modules/
+avatar_3d/dist/
+
+# Python build noise and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime output and logs
+*.log
+logs/
+downloads/
+screenshots/
