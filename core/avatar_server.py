@@ -75,6 +75,10 @@ class _AvatarHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         if path_only == "/vrm/mikey.vrm":
             vrm_path = self._vrm_getter() if self._vrm_getter else DEFAULT_VRM
             res = _read_vrm_cached(vrm_path) if vrm_path else None

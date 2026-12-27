@@ -88,6 +88,7 @@ class WhisperSTT:
         self.download_root = (cfg.get("download_root") or "").strip() or None
         self._model = None
         self._load_lock = asyncio.Lock()
+        self._last_used: float = 0.0
         # Set by each recognition: the language Whisper heard, as a code like
         # "tr". Empty until something has been said.
         self.detected_language = ""
@@ -102,17 +103,46 @@ class WhisperSTT:
 
     def _load_blocking(self):
         from faster_whisper import WhisperModel
+        from pathlib import Path
         t0 = time.monotonic()
-        model = WhisperModel(
-            self.model_name,
-            device=self.device,
-            compute_type=self._compute_type(),
-            cpu_threads=_threads(),
-            download_root=self.download_root,
-        )
-        return model, time.monotonic() - t0
+        try:
+            model = WhisperModel(
+                self.model_name,
+                device=self.device,
+                compute_type=self._compute_type(),
+                cpu_threads=_threads(),
+                download_root=self.download_root,
+            )
+            return model, time.monotonic() - t0
+        except Exception as e:
+            if "IncompleteSnapshotError" not in type(e).__name__ and "incomplete" not in str(e).lower():
+                raise
+            # Self-heal: remove ONLY 0-byte .incomplete blobs for this specific
+            # model and re-attempt a complete download once.
+            hf_dir = (
+                Path.home() / ".cache" / "huggingface" / "hub"
+                / f"models--Systran--faster-whisper-{self.model_name}" / "blobs"
+            )
+            if hf_dir.exists():
+                for inc in hf_dir.glob("*.incomplete"):
+                    try:
+                        if inc.stat().st_size == 0:
+                            inc.unlink()
+                    except OSError:
+                        pass
+            from huggingface_hub import snapshot_download
+            snapshot_download(repo_id=f"Systran/faster-whisper-{self.model_name}", local_files_only=False)
+            model = WhisperModel(
+                self.model_name,
+                device=self.device,
+                compute_type=self._compute_type(),
+                cpu_threads=_threads(),
+                download_root=self.download_root,
+            )
+            return model, time.monotonic() - t0
 
     async def _ensure_model(self, log=None):
+        self._last_used = time.monotonic()
         if self._model is not None:
             return self._model
         async with self._load_lock:
@@ -133,6 +163,23 @@ class WhisperSTT:
                     f"({self.device}, {self._compute_type()}, "
                     f"{_threads()} threads)")
             return self._model
+
+    def unload(self) -> bool:
+        """Safely release loaded Whisper weights from RAM (~90+ MB reclaimed)."""
+        if self._model is None:
+            return False
+        import gc
+        self._model = None
+        gc.collect()
+        return True
+
+    def unload_if_idle(self, idle_seconds: float = 180.0) -> bool:
+        """Unload Whisper weights when idle longer than `idle_seconds`."""
+        if self._model is None or self._last_used <= 0.0:
+            return False
+        if (time.monotonic() - self._last_used) >= idle_seconds:
+            return self.unload()
+        return False
 
     def _transcribe_blocking(self, samples) -> str:
         segments, info = self._model.transcribe(

@@ -104,8 +104,18 @@ class AnimeAvatar:
 
         # Ring speed varies by state smoothly via phase integration
         rate = 0.35
-        if self._state in ("THINKING", "PROCESSING"):
+        if self._state in ("IDLE",):
+            rate = 0.25
+        elif self._state in ("LISTENING",):
+            rate = 0.45
+        elif self._state in ("THINKING", "PROCESSING"):
             rate = 1.45
+        elif self._state in ("SUCCESS",):
+            rate = 0.80
+        elif self._state in ("ERROR",):
+            rate = 1.80
+        elif self._state in ("LOCKED",):
+            rate = 0.08
         elif self._speaking:
             rate = 0.95
         elif self._muted or self._state == "SLEEPING":

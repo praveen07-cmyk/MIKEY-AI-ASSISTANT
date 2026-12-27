@@ -29,8 +29,21 @@ config/wake_models/
 
 # Personal data and dev hub caches
 memory/long_term.json
+memory/routines.json
+memory/action_ledger.json
+memory/api_health_history.json
+memory/self_healing_history.json
+memory/task_memory.json
+memory/tasks/
+memory/usb_repair_history.json
+memory/permission_policy.json
+config/career_profile.json
+config/project_briefs/
+memory/career_data.json
+memory/resumes/
 memory/*.db
 memory/*.sqlite*
+.mikey_backups/
 .mikey_dev/
 .kilo/
 

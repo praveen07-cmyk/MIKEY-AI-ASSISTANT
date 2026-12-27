@@ -325,30 +325,118 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         return f"Could not move: {e}"
 
 
-def copy_file(path: str, name: str = "", destination: str = "") -> str:
+def _clear_readonly_if_needed(path: Path) -> None:
+    """Clear read-only bit ONLY on a destination file so updates/cleanups succeed."""
+    try:
+        import stat
+        mode = path.stat().st_mode
+        if not (mode & stat.S_IWRITE):
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _copy_tree_safe(src: Path, dst: Path, overwrite: bool = False) -> dict:
+    """
+    Windows-safe recursive directory copy.
+    - Preserves source files untouched.
+    - Normalizes paths case-insensitively on Windows (prevents src-into-src loops).
+    - Safely skips existing destination files unless `overwrite=True`.
+    - Handles read-only files (e.g. .git/objects) cleanly without failing the whole copy.
+    - Records exact relative path & sanitized exception for any inaccessible file.
+    """
+    src_norm = os.path.normcase(os.path.normpath(str(src.resolve())))
+    dst_norm = os.path.normcase(os.path.normpath(str(dst.resolve())))
+    if dst_norm == src_norm or dst_norm.startswith(src_norm + os.sep):
+        return {
+            "ok": False, "copied": 0, "skipped_existing": 0, "failed": [],
+            "error": "Destination cannot be the same as or inside the source folder.",
+        }
+
+    copied = 0
+    skipped_existing = 0
+    failed: list[dict] = []
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel_root = Path(root).relative_to(src)
+        target_root = dst / rel_root
+        try:
+            target_root.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            failed.append({"path": str(rel_root), "error": f"{type(e).__name__}: {e}"[:180]})
+            dirs[:] = []
+            continue
+
+        for fname in files:
+            s_file = Path(root) / fname
+            d_file = target_root / fname
+            rel_file = str(rel_root / fname).replace("\\", "/") if str(rel_root) != "." else fname
+            try:
+                if d_file.exists():
+                    if not overwrite:
+                        skipped_existing += 1
+                        continue
+                    _clear_readonly_if_needed(d_file)
+                shutil.copy2(str(s_file), str(d_file))
+                _clear_readonly_if_needed(d_file)
+                copied += 1
+            except PermissionError as e:
+                winerr = getattr(e, "winerror", None)
+                tag = f"WinError {winerr}" if winerr is not None else "PermissionError"
+                failed.append({"path": rel_file, "error": f"{tag}: access denied / locked"})
+            except OSError as e:
+                winerr = getattr(e, "winerror", None)
+                tag = f"WinError {winerr}" if winerr is not None else type(e).__name__
+                failed.append({"path": rel_file, "error": f"{tag}: {e.strerror or e}"[:160]})
+
+    return {
+        "ok": copied > 0 or len(failed) == 0,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "failed": failed,
+    }
+
+
+def copy_file(path: str, name: str = "", destination: str = "", overwrite: bool = False) -> str:
     try:
         base = _resolve_path(path)
         src  = (base / name) if name else base
         dst  = _resolve_path(destination) if destination else None
 
         if not src.exists():
-            return f"Source not found: {src.name}"
+            return f"Source not found: {src}"
         if dst is None:
             return "No destination specified."
         if not _is_safe_path(src):
-            return f"Access denied (source): {src}"
+            return f"Access denied (source policy): {src} — path is restricted by MIKEY safety rules."
         if not _is_safe_path(dst):
-            return f"Access denied (destination): {dst}"
+            return f"Access denied (destination policy): {dst} — path is restricted by MIKEY safety rules."
 
-        if dst.is_dir():
+        if dst.exists() and dst.is_dir() and not src.is_dir():
             dst = dst / src.name
 
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         if src.is_dir():
-            shutil.copytree(str(src), str(dst))
+            res = _copy_tree_safe(src, dst, overwrite=overwrite)
+            if res.get("error"):
+                return f"Could not copy: {res['error']}"
+            summary = (
+                f"Copied {res['copied']} file(s) from {src.name} → {dst}"
+                + (f" ({res['skipped_existing']} existing skipped)" if res["skipped_existing"] else "")
+            )
+            if res["failed"]:
+                sample = "; ".join(f"{f['path']} ({f['error']})" for f in res["failed"][:5])
+                summary += f" | {len(res['failed'])} inaccessible file(s) skipped: {sample}"
+            return summary
         else:
+            if dst.exists() and not overwrite:
+                return f"Skipped existing file (overwrite disabled): {dst}"
+            if dst.exists():
+                _clear_readonly_if_needed(dst)
             shutil.copy2(str(src), str(dst))
+            _clear_readonly_if_needed(dst)
 
         # The undo for a copy is deleting the copy — never the original.
         _copy = dst.resolve()
@@ -364,8 +452,15 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
 
         return f"Copied: {src.name} → {dst.parent.name}/"
 
+    except PermissionError as e:
+        winerr = getattr(e, "winerror", None)
+        code = f"WinError {winerr}" if winerr is not None else "PermissionError"
+        return (
+            f"File access denied ({code}): check if the file is open in another app "
+            f"(VS Code, Explorer, Python, Antivirus) or check write permissions on the destination."
+        )
     except Exception as e:
-        return f"Could not copy: {e}"
+        return f"Could not copy ({type(e).__name__}): {e}"
 
 
 def rename_file(path: str, name: str = "", new_name: str = "") -> str:

@@ -1013,6 +1013,19 @@ class JarvisLive:
             self._sec_voice_buf = []
             self._sec_voice_checking = False
 
+        # Background API Health, Expiry & Failure Monitor (15-min interval).
+        # Explicitly excludes ElevenLabs via centralized exclusion list.
+        try:
+            from core.api_health_monitor import APIHealthMonitor
+            self._api_health_monitor = APIHealthMonitor(
+                on_alert=lambda a: self.ui.write_log(str(a.get("message") or "")),
+            )
+            self.ui.set_api_health_monitor(self._api_health_monitor)
+            self._api_health_monitor.start(run_initial_check=True)
+        except Exception as e:
+            print(f"[APIHealth] Init warning: {e}")
+            self._api_health_monitor = None
+
     # ── Wake word: state machine ─────────────────────────────────────────────
 
     def _wake_state(self) -> dict:
@@ -1270,6 +1283,12 @@ class JarvisLive:
             print(f"[JARVIS] session summary not saved on exit: {e!r}")
 
     def _stop_engines(self) -> None:
+        mon = getattr(self, "_api_health_monitor", None)
+        if mon is not None:
+            try:
+                mon.stop(timeout=2.0)
+            except Exception:
+                pass
         sec = getattr(self, "_owner_security", None)
         if sec is not None:
             try:
@@ -1557,9 +1576,44 @@ class JarvisLive:
         return (url, key, f"{url}/auto-login?key={key}", manual,
                 getattr(self._dashboard, "_bind_error", "") or "")
 
+    def _get_supervisor(self):
+        sup = getattr(self, "_master_supervisor", None)
+        if sup is None:
+            from core.master_supervisor import get_master_supervisor
+            sup = get_master_supervisor()
+            self._master_supervisor = sup
+        return sup
+
+    def supervise_voice_command(self, transcript: str):
+        """Lightweight, non-blocking MasterSupervisor classification for recognized voice commands.
+        Never touches or selects ElevenLabs as an LLM provider and preserves Owner Security & Privacy Shield."""
+        try:
+            sp = self._get_supervisor().plan(transcript)
+            if sp.blocked:
+                self.ui.write_log(f"SECURITY: Voice command blocked — {sp.block_reason}")
+                return sp
+            if sp.complexity == "complex" or sp.agent in ("coding", "research", "planning", "verification"):
+                self.ui.write_log(
+                    f"SUPERVISOR [voice]: role={sp.agent} · complexity={sp.complexity} · "
+                    f"route={sp.model_choice.provider}/{sp.model_choice.model}"
+                )
+            return sp
+        except Exception:
+            return None
+
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
+        # Zero Financial Data Access: never transmit financial secrets to Gemini.
+        try:
+            from core.privacy_shield import scan_text as _ps_scan
+            _ps = _ps_scan(text, source="desktop_text")
+            if _ps.blocked:
+                self.ui.write_log(f"PRIVACY: {_ps.alert}")
+                self.ui.show_content("PRIVACY SHIELD ACTIVATED", _ps.alert)
+                return
+        except Exception:
+            pass
         # Owner-only gate: block typed commands while MIKEY is locked.
         sec = getattr(self, "_owner_security", None)
         if sec is not None:
@@ -1573,13 +1627,41 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log(f"SYS: I'm asleep — say '{self._wake_phrase}' or tap WAKE NOW first.")
             return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        # Master Supervisor: fast intent/complexity classification, ambiguity & duplicate guard
+        _guard = None
+        _guard_key = f"text:{text.strip().lower()}"
+        try:
+            from core.stability_engine import get_task_guard
+            _sp = self._get_supervisor().plan(text)
+            if _sp.blocked:
+                self.ui.write_log(f"PRIVACY: {_sp.block_reason}")
+                return
+            if _sp.needs_clarification:
+                self.ui.write_log(f"MIKEY: {_sp.clarification_prompt}")
+                return
+            _guard = get_task_guard()
+            if not _guard.try_acquire(_guard_key):
+                self.ui.write_log("SYS: Duplicate command already in flight — skipped.")
+                return
+            if _sp.complexity == "complex" or _sp.agent in ("coding", "research", "planning", "verification"):
+                self.ui.write_log(
+                    f"SUPERVISOR: role={_sp.agent} · complexity={_sp.complexity} · "
+                    f"route={_sp.model_choice.provider}/{_sp.model_choice.model}"
+                )
+        except Exception:
+            _guard = None
+
+        async def _send_supervised():
+            try:
+                await self.session.send_client_content(
+                    turns={"role": "user", "parts": [{"text": text}]},
+                    turn_complete=True
+                )
+            finally:
+                if _guard is not None:
+                    _guard.release(_guard_key)
+
+        asyncio.run_coroutine_threadsafe(_send_supervised(), self._loop)
 
     def _tail_active(self) -> bool:
         """True while the speakers may still be finishing our last sentence."""
@@ -1941,6 +2023,38 @@ class JarvisLive:
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
+
+        # ── Zero Financial Data Privacy Shield ───────────────────────────────
+        # Block financial secrets and banking/payment files BEFORE any tool
+        # reads files, stores memory, logs arguments, or calls external APIs.
+        try:
+            from core.privacy_shield import (
+                PRIVACY_ALERT as _PRIV_ALERT,
+                is_sensitive_path as _ps_path,
+                redact_for_log as _ps_redact,
+                sanitize_structure as _ps_clean,
+            )
+            for _pk in ("file_path", "path", "folder", "source", "target"):
+                _pv = args.get(_pk)
+                if _pv and _ps_path(str(_pv), source=f"tool:{name}").blocked:
+                    print(f"[PrivacyShield] Blocked sensitive file access in '{name}'")
+                    self.ui.write_log(f"PRIVACY: {_PRIV_ALERT}")
+                    self.ui.show_content("PRIVACY SHIELD ACTIVATED", _PRIV_ALERT)
+                    return types.FunctionResponse(
+                        id=fc.id, name=name,
+                        response={"result": _PRIV_ALERT},
+                    )
+            _, _ps_blocked, _ps_cats = _ps_clean(args, source=f"tool:{name}")
+            if _ps_blocked:
+                print(f"[PrivacyShield] Blocked financial content in '{name}' (categories={_ps_cats})")
+                self.ui.write_log(f"PRIVACY: {_PRIV_ALERT}")
+                self.ui.show_content("PRIVACY SHIELD ACTIVATED", _PRIV_ALERT)
+                return types.FunctionResponse(
+                    id=fc.id, name=name,
+                    response={"result": _PRIV_ALERT},
+                )
+        except Exception:
+            pass
 
         print(f"[JARVIS] 🔧 {name}  {args}")
         _t_tool = time.monotonic()
@@ -2463,6 +2577,7 @@ class JarvisLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                self.supervise_voice_command(full_in)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -3283,6 +3398,33 @@ class JarvisLive:
                 # install this returns None in a few microseconds and nothing
                 # below behaves any differently.
                 self._engine_caps = self._resolve_engine_caps()
+                if self._engine_caps is None:
+                    # Cloud Gemini Live session — never hammer the WebSocket or spam
+                    # "NET: Connection failed (a VPN may be required)" when offline.
+                    from core.offline_mode import check_internet as _check_inet, check_ollama_server as _check_ol
+                    inet_ok = await asyncio.to_thread(_check_inet, 1.5)
+                    if not inet_ok:
+                        if not getattr(self, "_offline_notice_shown", False):
+                            self._offline_notice_shown = True
+                            ol_up, ol_model, _ = await asyncio.to_thread(_check_ol)
+                            if ol_up and ol_model:
+                                self.ui.write_log(
+                                    "SYS: Offline mode active — local Ollama (qwen2.5:3b) ready. "
+                                    "Cloud Gemini Live paused (Internet Required)."
+                                )
+                            else:
+                                self.ui.write_log(
+                                    "SYS: Offline — Local AI Unavailable (start Ollama). "
+                                    "Cloud Gemini Live paused (Internet Required)."
+                                )
+                        self._conn_backoff = 0
+                        self.ui.set_state("SLEEPING")
+                        await asyncio.sleep(10)
+                        continue
+                    if getattr(self, "_offline_notice_shown", False):
+                        self._offline_notice_shown = False
+                        self.ui.write_log("SYS: Internet restored — reconnecting Cloud Gemini Live.")
+
                 if self._engine_caps is None and not _gemini_usable():
                     # Nothing can hold the conversation: Gemini has no key (or the
                     # user chose not to use it) and no local engine is set up.
@@ -3553,12 +3695,23 @@ class JarvisLive:
                     "ConnectionRefusedError", "OSError", "Cannot connect",
                 ))
                 if is_net_err:
-                    _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
-                    self._conn_backoff = _conn_backoff
-                    self.ui.write_log(
-                        f"NET: Connection failed — retrying in {_conn_backoff}s. "
-                        "(a VPN may be required)"
-                    )
+                    from core.offline_mode import check_internet as _check_inet
+                    inet_now = await asyncio.to_thread(_check_inet, 1.5)
+                    if not inet_now:
+                        if not getattr(self, "_offline_notice_shown", False):
+                            self._offline_notice_shown = True
+                            self.ui.write_log(
+                                "SYS: Offline mode active — cloud connection paused (Internet Required). "
+                                "Local Ollama & offline tools remain available."
+                            )
+                        self._conn_backoff = 10
+                    else:
+                        _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
+                        self._conn_backoff = _conn_backoff
+                        self.ui.write_log(
+                            f"NET: Connection failed — retrying in {_conn_backoff}s. "
+                            "(a VPN may be required)"
+                        )
                 else:
                     self._conn_backoff = 3
             finally:

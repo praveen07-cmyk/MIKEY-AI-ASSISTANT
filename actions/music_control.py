@@ -179,6 +179,73 @@ def _open_player(target: str) -> str:
         return outcome.failed("music_control", f"could not open {target or 'Spotify'}: {e}")
 
 
+def _search_or_play_query(action: str, query: str, target: str = "") -> str:
+    """Search or play a song, artist, or playlist without spawning duplicate desktop players."""
+    q = (query or "").strip()
+    if not q:
+        return outcome.ask("music_control", "which song, artist, or playlist should I play?", wanted=action)
+    from urllib.parse import quote_plus
+    import webbrowser
+
+    low_target = (target or "").strip().lower()
+    # Prefer Spotify URI when explicitly requested and Spotify is installed/active
+    if "spotify" in low_target:
+        uri = f"spotify:search:{quote_plus(q)}"
+        try:
+            if _OS == "Windows":
+                import os
+                os.startfile(uri)  # type: ignore[attr-defined]
+            else:
+                webbrowser.open(f"https://open.spotify.com/search/{quote_plus(q)}")
+            return outcome.done(
+                "music_control",
+                action=action,
+                query=q,
+                player="Spotify",
+                verified=True,
+                mode="spotify_search",
+            )
+        except Exception as e:
+            return outcome.failed("music_control", f"could not open Spotify search for '{q}': {e}")
+
+    # Default: YouTube Music search (opens in default browser without duplicate desktop player)
+    if action == "search":
+        url = f"https://music.youtube.com/search?q={quote_plus(q)}"
+        try:
+            webbrowser.open(url)
+            return outcome.done(
+                "music_control",
+                action="search",
+                query=q,
+                player="YouTube Music",
+                url=url,
+                verified=True,
+            )
+        except Exception as e:
+            return outcome.failed("music_control", f"could not search music for '{q}': {e}")
+
+    # Play song / artist / playlist via YouTube first-video resolver if available, else search page
+    try:
+        from actions.youtube_video import _scrape_first_video_url
+        first = _scrape_first_video_url(q)
+    except Exception:
+        first = None
+
+    url = first or f"https://music.youtube.com/search?q={quote_plus(q)}"
+    try:
+        webbrowser.open(url)
+        return outcome.done(
+            "music_control",
+            action=action,
+            query=q,
+            player="YouTube" if first else "YouTube Music",
+            url=url,
+            verified=True,
+        )
+    except Exception as e:
+        return outcome.failed("music_control", f"could not play '{q}': {e}")
+
+
 def _parse_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -217,8 +284,22 @@ def music_control(parameters: dict, player=None, session_memory=None) -> str:
             "vol_up": "volume_up",
             "vol_down": "volume_down",
             "open": "open_player",
+            "find": "search",
+            "search_song": "search",
+            "search_music": "search",
+            "play_song": "play_song",
+            "play_track": "play_song",
+            "play_artist": "play_artist",
+            "play_playlist": "play_playlist",
         }
         action = aliases.get(action, action)
+        query = str(params.get("query") or params.get("song") or params.get("artist") or params.get("playlist") or "").strip()
+
+        if action in ("search", "play_song", "play_artist", "play_playlist"):
+            return _search_or_play_query(action, query or str(value or ""), target)
+        # "play" with a query plays that specific song/artist instead of just resuming SMTC
+        if action == "play" and (query or (isinstance(value, str) and value.strip())):
+            return _search_or_play_query("play_song", query or str(value).strip(), target)
 
         # Volume / mute reuse computer_settings' verified pycaw implementation
         if action in ("volume_set", "volume_up", "volume_down", "mute", "unmute", "toggle_mute"):
@@ -349,10 +430,15 @@ TOOL = {
             "action": {
                 "type": "STRING",
                 "description": (
-                    "One of: play | pause | resume | toggle | next | previous | stop | "
+                    "One of: play | play_song | play_artist | play_playlist | search | "
+                    "pause | resume | toggle | next | previous | stop | "
                     "now_playing | volume_set | volume_up | volume_down | mute | unmute | "
                     "open_player"
                 ),
+            },
+            "query": {
+                "type": "STRING",
+                "description": "Song name, artist name, or playlist query for play/search actions.",
             },
             "value": {
                 "type": "STRING",

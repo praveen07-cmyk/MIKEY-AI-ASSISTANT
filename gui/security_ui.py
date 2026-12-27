@@ -27,6 +27,7 @@ from core.owner_security import (
     FaceVerifier,
     OwnerSecurityManager,
 )
+from gui.liquid_glass import glass_dialog_qss
 from gui.style import btn_css, hud_font, mono_font, px_font
 from gui.theme import BASE_DIR, C
 
@@ -59,9 +60,10 @@ def _record_ram_audio(seconds: float = 2.6, sample_rate: int = 16000) -> Optiona
 
 def _panel_css() -> str:
     return (
-        f"background: {C.PANEL};"
-        f"border: 2px solid {C.BORDER_B};"
-        f"border-radius: 10px;"
+        "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+        "stop:0 #0d2240, stop:0.18 #08182e, stop:1 #050f1f);"
+        "border: 1.5px solid #00e5ff;"
+        "border-radius: 10px;"
     )
 
 
@@ -424,12 +426,7 @@ class OwnerSecurityOverlay(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
         self.setObjectName("OwnerSecurityOverlay")
-        self.setStyleSheet(
-            f"#OwnerSecurityOverlay {{ {_panel_css()} }}"
-            f"QScrollBar:vertical {{ background: {C.DARK}; width: 8px; border-radius: 4px; }}"
-            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 24px; border-radius: 4px; }}"
-            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
-        )
+        self.setStyleSheet(glass_dialog_qss())
         self._busy = False
 
         root = QVBoxLayout(self)

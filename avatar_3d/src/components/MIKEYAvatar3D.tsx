@@ -80,23 +80,58 @@ const VRMCharacterRig: React.FC<SceneProps> = ({
   onLoaded,
   onMissingOrError,
 }) => {
-  const { scene, camera } = useThree();
+  const { scene, camera, size } = useThree();
   const [vrm, setVrm] = useState<VRM | null>(null);
   const animCtrl = useMemo(() => new AvatarAnimationController(), []);
   const exprCtrl = useMemo(() => new AvatarExpressionController(), []);
   const lipCtrl = useMemo(() => new AvatarLipSyncController(), []);
   const holoRingRef = useRef<THREE.Mesh>(null);
   const holoRing2Ref = useRef<THREE.Mesh>(null);
+  const holoRing3Ref = useRef<THREE.Mesh>(null);
   const crystalGroupRef = useRef<THREE.Group>(null);
   const crystalShardsRef = useRef<THREE.Group>(null);
+  const starFieldRef = useRef<THREE.Points>(null);
 
   const [focusY, setFocusY] = useState(1.24);
 
-  // Frame camera toward upper body / bust portrait cleanly with headroom
+  // Lightweight ambient crystal-dust starfield (single draw call, 72 points)
+  const starPositions = useMemo(() => {
+    const count = 72;
+    const arr = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      // Distribute around an outer halo annulus so particles never obscure the face
+      const angle = (i / count) * Math.PI * 2 + (i % 5) * 0.37;
+      const radius = 0.42 + ((i * 73) % 100) / 100 * 0.58;
+      arr[i * 3] = Math.cos(angle) * radius;
+      arr[i * 3 + 1] = (((i * 41) % 100) / 100 - 0.5) * 0.95;
+      arr[i * 3 + 2] = -0.35 - ((i * 29) % 100) / 100 * 0.55;
+    }
+    return arr;
+  }, []);
+
+  const shardSpecs = useMemo(
+    () =>
+      [
+        [-0.49, 0.06, 0.044, '#00e5ff'],
+        [0.49, 0.06, 0.044, '#00e5ff'],
+        [-0.38, 0.32, 0.032, '#87ceeb'],
+        [0.38, 0.32, 0.032, '#87ceeb'],
+        [-0.34, -0.22, 0.026, '#7ceeff'],
+        [0.34, -0.22, 0.026, '#7ceeff'],
+        [0.0, 0.49, 0.030, '#eaf8ff'],
+      ] as const,
+    [],
+  );
+
+  // Frame camera toward upper body / bust portrait cleanly with headroom.
+  // On narrow portrait viewports (e.g. 390x844), pull back proportionally so
+  // outer crystal rings and braided hair stay visible without changing desktop/tablet.
   useEffect(() => {
-    camera.position.set(0, focusY + 0.05, 1.48);
+    const aspect = size.height > 0 ? size.width / size.height : 1.6;
+    const z = aspect < 0.65 ? Math.min(2.45, 1.48 * (0.68 / Math.max(0.35, aspect))) : 1.48;
+    camera.position.set(0, focusY + 0.05, z);
     camera.lookAt(0, focusY - 0.02, 0);
-  }, [camera, focusY]);
+  }, [camera, focusY, size.width, size.height]);
 
   // Load VRM via @pixiv/three-vrm VRMLoaderPlugin
   useEffect(() => {
@@ -131,6 +166,34 @@ const VRMCharacterRig: React.FC<SceneProps> = ({
         }
         loaded.scene.traverse((obj) => {
           obj.frustumCulled = false;
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh || !mesh.material) return;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          mats.forEach((raw) => {
+            const m = raw as THREE.Material & Record<string, unknown>;
+            // Crisp anisotropic filtering on all character textures (eyes, hair strands, outfit)
+            const texKeys = [
+              'map', 'normalMap', 'roughnessMap', 'metalnessMap',
+              'emissiveMap', 'shadeMultiplyTexture', 'rimMultiplyTexture', 'matcapTexture',
+            ];
+            for (const k of texKeys) {
+              const t = m[k] as THREE.Texture | undefined;
+              if (t && t.isTexture) {
+                t.anisotropy = 8;
+                t.needsUpdate = true;
+              }
+            }
+            // Gently deepen MToon/Standard overbright diffuse response so skin & white dress keep detail
+            const col = m.color as THREE.Color | undefined;
+            if (col && col.isColor) {
+              col.multiplyScalar(0.90);
+            }
+            // Soften excessive emissive wash on MToon materials
+            if (typeof m.emissiveIntensity === 'number' && m.emissiveIntensity > 0.35) {
+              m.emissiveIntensity *= 0.65;
+            }
+            raw.needsUpdate = true;
+          });
         });
         loaded.scene.updateMatrixWorld(true);
         const headNode = loaded.humanoid?.getNormalizedBoneNode(VRMHumanBoneName.Head);
@@ -186,21 +249,31 @@ const VRMCharacterRig: React.FC<SceneProps> = ({
     const dt = Math.min(0.05, delta);
 
     // Subtle holographic diamond crystal rings behind the 3D character
+    const t = performance.now() * 0.001;
     if (holoRingRef.current) {
-      holoRingRef.current.rotation.z += dt * (bridge.speaking ? 0.55 : 0.16);
+      holoRingRef.current.rotation.z += dt * (bridge.speaking ? 0.52 : 0.14);
     }
     if (holoRing2Ref.current) {
-      holoRing2Ref.current.rotation.z -= dt * (bridge.state === 'THINKING' ? 0.85 : 0.24);
+      holoRing2Ref.current.rotation.z -= dt * (bridge.state === 'THINKING' ? 0.80 : 0.20);
+    }
+    if (holoRing3Ref.current) {
+      holoRing3Ref.current.rotation.z += dt * (bridge.state === 'THINKING' ? 0.35 : 0.08);
     }
     if (crystalGroupRef.current) {
-      crystalGroupRef.current.rotation.z += dt * (bridge.speaking ? 0.28 : 0.09);
-      const pulse = 1 + (bridge.muted ? 0 : bridge.amp * 0.045);
+      crystalGroupRef.current.rotation.z += dt * (bridge.speaking ? 0.24 : 0.08);
+      const pulse = 1 + Math.sin(t * 1.1) * 0.012 + (bridge.muted ? 0 : bridge.amp * 0.04);
       crystalGroupRef.current.scale.setScalar(pulse);
     }
     if (crystalShardsRef.current) {
       crystalShardsRef.current.children.forEach((child, idx) => {
-        child.rotation.y += dt * (0.45 + idx * 0.08);
+        child.rotation.y += dt * (0.42 + idx * 0.07);
+        const baseY = shardSpecs[idx]?.[1] ?? 0;
+        child.position.y = baseY + Math.sin(t * 1.35 + idx * 1.05) * 0.018;
       });
+    }
+    if (starFieldRef.current) {
+      starFieldRef.current.rotation.z += dt * 0.025;
+      starFieldRef.current.rotation.y = Math.sin(t * 0.22) * 0.05;
     }
 
     if (!vrm) return;
@@ -227,69 +300,97 @@ const VRMCharacterRig: React.FC<SceneProps> = ({
     );
   });
 
-  const ringColor = bridge.muted ? '#e06c75' : bridge.speaking ? '#87ceeb' : '#00d9ff';
+  const ringColor = bridge.muted
+    ? '#e06c75'
+    : bridge.state === 'THINKING'
+      ? '#38bdf8'
+      : bridge.speaking
+        ? '#7ceeff'
+        : '#00d9ff';
 
   return (
     <>
-      <ambientLight intensity={0.64} color="#eef7ff" />
-      <hemisphereLight args={['#eaf8ff', '#080d18', 0.68]} />
-      <directionalLight position={[1.4, 2.2, 2.0]} intensity={1.06} color="#f7fbff" />
-      <directionalLight position={[-1.2, 1.0, 1.5]} intensity={0.44} color="#bfefff" />
-      {/* Light Sky Blue & Cyan rim lights matching diamond crystal HUD */}
-      <pointLight position={[-1.6, 1.5, -0.8]} intensity={2.2 + bridge.amp * 1.4} color="#87ceeb" />
-      <pointLight position={[1.6, 1.4, -0.6]} intensity={2.0 + bridge.amp * 1.2} color="#00d9ff" />
+      {/* Calibrated anime-game MToon lighting: rich skin tones, crisp sapphire eyes, zero blowout */}
+      <ambientLight intensity={0.24} color="#f5ebe4" />
+      <hemisphereLight args={['#f0f5ff', '#1c2438', 0.30]} />
+      <directionalLight position={[1.45, 2.05, 1.9]} intensity={0.86} color="#fff1e3" />
+      <directionalLight position={[-1.35, 0.95, 1.35]} intensity={0.22} color="#c2ddff" />
+      <pointLight position={[-1.55, 1.50, -0.82]} intensity={0.70 + bridge.amp * 0.45} color="#67e8f9" />
+      <pointLight position={[1.55, 1.42, -0.68]} intensity={0.62 + bridge.amp * 0.35} color="#38bdf8" />
 
-      {/* Backdrop glowing diamond crystal rings & faceted crystal geometry behind character */}
+      {/* Backdrop layered glowing holographic crystal rings */}
       <mesh ref={holoRingRef} position={[0, focusY, -0.46]}>
         <ringGeometry args={[0.37, 0.382, 96]} />
-        <meshBasicMaterial color="#00d9ff" transparent opacity={0.55} side={THREE.DoubleSide} />
+        <meshBasicMaterial color="#00d9ff" transparent opacity={0.58} side={THREE.DoubleSide} />
       </mesh>
       <mesh ref={holoRing2Ref} position={[0, focusY, -0.52]}>
-        <ringGeometry args={[0.445, 0.454, 96]} />
-        <meshBasicMaterial color={ringColor} transparent opacity={0.38} side={THREE.DoubleSide} />
+        <ringGeometry args={[0.445, 0.455, 96]} />
+        <meshBasicMaterial color={ringColor} transparent opacity={0.42} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh ref={holoRing3Ref} position={[0, focusY, -0.62]}>
+        <ringGeometry args={[0.56, 0.568, 128]} />
+        <meshBasicMaterial color="#7ceeff" transparent opacity={0.22} side={THREE.DoubleSide} />
       </mesh>
 
       <group ref={crystalGroupRef} position={[0, focusY, -0.56]}>
-        {/* Outer diamond crystal ring frame */}
+        {/* Outer octagonal crystal ring frame */}
         <mesh>
-          <ringGeometry args={[0.495, 0.502, 8]} />
-          <meshBasicMaterial color="#bfefff" transparent opacity={0.28} side={THREE.DoubleSide} />
+          <ringGeometry args={[0.495, 0.503, 8]} />
+          <meshBasicMaterial color="#bfefff" transparent opacity={0.30} side={THREE.DoubleSide} />
         </mesh>
         {/* Inner rotated diamond crystal lattice */}
         <mesh rotation={[0, 0, Math.PI / 4]}>
-          <ringGeometry args={[0.32, 0.327, 4]} />
-          <meshBasicMaterial color="#eaf8ff" transparent opacity={0.22} side={THREE.DoubleSide} />
+          <ringGeometry args={[0.32, 0.328, 4]} />
+          <meshBasicMaterial color="#eaf8ff" transparent opacity={0.24} side={THREE.DoubleSide} />
         </mesh>
       </group>
 
-      {/* Floating 3D diamond crystal shards framing left/right of the ring */}
+      {/* Ambient luminous crystal dust particles (single draw call) */}
+      <points ref={starFieldRef} position={[0, focusY, 0]}>
+        <bufferGeometry>
+          <bufferAttribute
+            attach="attributes-position"
+            count={starPositions.length / 3}
+            array={starPositions}
+            itemSize={3}
+          />
+        </bufferGeometry>
+        <pointsMaterial
+          color="#bfefff"
+          size={0.016}
+          sizeAttenuation
+          transparent
+          opacity={0.62}
+          depthWrite={false}
+        />
+      </points>
+
+      {/* Floating 3D diamond crystal shards with gentle vertical bob */}
       <group ref={crystalShardsRef} position={[0, focusY, -0.48]}>
-        {[
-          [-0.47, 0.04, 0.042, '#00d9ff'],
-          [0.47, 0.04, 0.042, '#00d9ff'],
-          [-0.36, 0.30, 0.030, '#87ceeb'],
-          [0.36, 0.30, 0.030, '#87ceeb'],
-          [0.0, 0.47, 0.028, '#eaf8ff'],
-        ].map(([x, y, sz, col], idx) => (
-          <mesh key={idx} position={[Number(x), Number(y), 0]} scale={[0.72, 1.38, 0.72]}>
-            <octahedronGeometry args={[Number(sz), 0]} />
+        {shardSpecs.map(([x, y, sz, col], idx) => (
+          <mesh key={idx} position={[x, y, 0]} scale={[0.72, 1.38, 0.72]}>
+            <octahedronGeometry args={[sz, 0]} />
             <meshStandardMaterial
               color="#eaf8ff"
-              emissive={String(col)}
-              emissiveIntensity={0.85}
+              emissive={col}
+              emissiveIntensity={0.92}
               transparent
-              opacity={0.78}
-              roughness={0.12}
-              metalness={0.25}
+              opacity={0.82}
+              roughness={0.1}
+              metalness={0.28}
             />
           </mesh>
         ))}
       </group>
 
-      {/* Base diamond crystal halo ring beneath character */}
+      {/* Concentric diamond crystal base halo rings beneath character */}
       <mesh position={[0, focusY - 0.34, -0.20]} rotation={[-Math.PI / 2.25, 0, 0]}>
         <ringGeometry args={[0.30, 0.345, 72]} />
-        <meshBasicMaterial color="#00d9ff" transparent opacity={0.26} side={THREE.DoubleSide} />
+        <meshBasicMaterial color="#00d9ff" transparent opacity={0.28} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh position={[0, focusY - 0.345, -0.20]} rotation={[-Math.PI / 2.25, 0, 0]}>
+        <ringGeometry args={[0.42, 0.432, 72]} />
+        <meshBasicMaterial color="#87ceeb" transparent opacity={0.18} side={THREE.DoubleSide} />
       </mesh>
 
       {vrm ? <primitive object={vrm.scene} /> : <HoloVRMPlaceholder bridge={bridge} />}
@@ -344,8 +445,22 @@ export const MIKEYAvatar3D: React.FC<MIKEYAvatar3DProps> = ({
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
     >
+      {/* Zero-draw-call subtle icy-cyan radial aura behind the character */}
+      <div
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 44%, rgba(0, 217, 255, 0.14) 0%, rgba(14, 38, 68, 0.08) 42%, rgba(6, 13, 26, 0) 72%)',
+        }}
+      />
       <Canvas
-        gl={{ alpha: true, antialias: true, powerPreference: 'high-performance' }}
+        gl={{
+          alpha: true,
+          antialias: true,
+          powerPreference: 'high-performance',
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 0.84,
+        }}
         dpr={[1, 2]}
         camera={{ fov: 30, near: 0.1, far: 25 }}
         style={{ background: 'transparent' }}

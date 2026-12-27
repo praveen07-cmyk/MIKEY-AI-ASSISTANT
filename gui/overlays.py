@@ -188,39 +188,109 @@ class SetupOverlay(QWidget):
         self.done.emit(key, self._sel_os)
 
 
+COLOR_PRESETS: tuple[tuple[str, str], ...] = (
+    # Core Colors (Pure Black FIRST)
+    ("Pure Black", "#000000"),
+    ("Midnight Black", "#050505"),
+    ("Dark Charcoal", "#1c1c1c"),
+    ("Pure White", "#ffffff"),
+    ("Silver", "#c0c0c0"),
+    ("Grey", "#808080"),
+    # Blue Colors
+    ("Electric Blue", "#0015ff"),
+    ("Sky Blue", "#00bfff"),
+    ("Cyan", "#00ffff"),
+    ("Ice Blue", "#a5f3fc"),
+    ("Royal Blue", "#4169e1"),
+    ("Navy Blue", "#000080"),
+    # Premium Colors
+    ("Diamond Crystal", "#b9f2ff"),
+    ("Sapphire", "#0f52ba"),
+    ("Purple", "#8000ff"),
+    ("Violet", "#8f00ff"),
+    ("Magenta", "#ff00ff"),
+    ("Rose Pink", "#ff007f"),
+    # Additional Colors
+    ("Emerald Green", "#00ff7f"),
+    ("Lime Green", "#39ff14"),
+    ("Gold", "#ffd700"),
+    ("Orange", "#ff8c00"),
+    ("Crimson Red", "#dc143c"),
+)
+
+
+def _normalize_hex(raw: str) -> str | None:
+    """Validate and normalize #RGB or #RRGGBB into lowercase #rrggbb."""
+    s = (raw or "").strip().lower()
+    if not s.startswith("#"):
+        return None
+    body = s[1:]
+    if len(body) == 3:
+        try:
+            int(body, 16)
+        except ValueError:
+            return None
+        return "#" + "".join(ch * 2 for ch in body)
+    if len(body) == 6:
+        try:
+            int(body, 16)
+        except ValueError:
+            return None
+        return "#" + body
+    return None
+
+
 class HueWheel(QWidget):
     """
-    Circular colour picker. The user drags the handle (small white circle)
-    around the wheel to choose from ALL hues. The filled circle in the centre
-    is a live preview of the selected colour.
+    Circular colour picker with smooth drag handle, full HSV preview,
+    mouse/touch drag, and keyboard Left/Right hue adjustment.
     """
 
     hue_picked    = pyqtSignal(str)   # while dragging (live)
     hue_committed = pyqtSignal(str)   # when the handle is released
 
-    _RING = 16   # ring thickness (px)
+    _RING = 18   # ring thickness (px)
 
     def __init__(self, initial_hex: str = DEFAULT_UI_COLOR, parent=None):
         super().__init__(parent)
-        self.setFixedSize(148, 148)
+        self.setFixedSize(156, 156)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+        self.setAccessibleName("Color hue wheel")
+        self.setToolTip("Drag the handle (or use Left/Right arrow keys) to pick a hue")
         self._hue  = 0.53
+        self._sat  = 1.0
+        self._val  = 1.0
         self._drag = False
         self.set_color(initial_hex)
 
     # ── API ──────────────────────────────────────────────────────────────────
     def color(self) -> str:
-        return QColor.fromHsvF(self._hue, 1.0, 1.0).name()
+        return QColor.fromHsvF(self._hue, self._sat, self._val).name()
+
+    def set_sv(self, sat: float, val: float):
+        self._sat = max(0.0, min(1.0, float(sat)))
+        self._val = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    def hsv(self) -> tuple[float, float, float]:
+        return (self._hue, self._sat, self._val)
 
     def set_color(self, hex_str: str):
-        c = QColor((hex_str or "").strip())
-        if c.isValid() and c.hsvHueF() >= 0:
-            self._hue = c.hsvHueF()
+        norm = _normalize_hex(hex_str)
+        c = QColor(norm) if norm else QColor((hex_str or "").strip())
+        if c.isValid():
+            h = c.hsvHueF()
+            if h >= 0:
+                self._hue = h
+            self._sat = max(0.0, min(1.0, c.hsvSaturationF()))
+            self._val = max(0.0, min(1.0, c.valueF()))
             self.update()
 
     # ── geometry helpers ─────────────────────────────────────────────────────
     def _ring_rect(self) -> QRectF:
-        m = self._RING / 2 + 3
+        m = self._RING / 2 + 5
         return QRectF(self.rect()).adjusted(m, m, -m, -m)
 
     def _hue_from_pos(self, pos: QPointF) -> float:
@@ -240,30 +310,33 @@ class HueWheel(QWidget):
         center = rect.center()
 
         grad = QConicalGradient(center, 0)
-        for i in range(0, 361, 20):
+        for i in range(0, 361, 15):
             grad.setColorAt(i / 360.0, QColor.fromHsvF((i % 360) / 360.0, 1.0, 1.0))
         p.setPen(QPen(QBrush(grad), self._RING))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(rect)
 
-        # centre preview circle
-        preview = QColor.fromHsvF(self._hue, 1.0, 1.0)
+        # centre live preview circle (reflects full HSV incl. black/white/grey)
+        preview = QColor.fromHsvF(self._hue, self._sat, self._val)
         inner   = rect.adjusted(30, 30, -30, -30)
-        p.setPen(QPen(qcol(C.BORDER_B), 1))
+        p.setPen(QPen(qcol(C.BORDER_B), 1.5))
         p.setBrush(QBrush(preview))
         p.drawEllipse(inner)
 
-        # draggable handle
+        # clamped larger draggable handle with soft dark halo + crisp white rim
         r   = rect.width() / 2
         ang = self._hue * 2 * math.pi
         hx  = center.x() + r * math.cos(ang)
         hy  = center.y() - r * math.sin(ang)
-        p.setPen(QPen(QColor("#00060a"), 2))
-        p.setBrush(QBrush(QColor("#ffffff")))
-        p.drawEllipse(QPointF(hx, hy), 7.5, 7.5)
+        p.setPen(QPen(QColor(0, 0, 0, 180), 4.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(hx, hy), 9.5, 9.5)
+        p.setPen(QPen(QColor("#ffffff"), 2.5))
+        p.setBrush(QBrush(QColor.fromHsvF(self._hue, 1.0, 1.0)))
+        p.drawEllipse(QPointF(hx, hy), 8.5, 8.5)
         p.end()
 
-    # ── fare ─────────────────────────────────────────────────────────────────
+    # ── mouse / keyboard / touch ─────────────────────────────────────────────
     def mousePressEvent(self, e):
         self._drag = True
         self._hue  = self._hue_from_pos(e.position())
@@ -281,27 +354,41 @@ class HueWheel(QWidget):
             self._drag = False
             self.hue_committed.emit(self.color())
 
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Left:
+            self._hue = (self._hue + 1.0 / 36.0) % 1.0
+            self.update()
+            self.hue_committed.emit(self.color())
+            return
+        if e.key() == Qt.Key.Key_Right:
+            self._hue = (self._hue - 1.0 / 36.0) % 1.0
+            self.update()
+            self.hue_committed.emit(self.color())
+            return
+        super().keyPressEvent(e)
+
 
 class CustomizeOverlay(QWidget):
     """Floating overlay — change assistant name, user name, UI colour and voice."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 400, 588
+    watermark_changed = pyqtSignal(bool)     # dashboard-only "By Praveen" watermark toggle
+    _OW, _OH = 432, 706
 
     def __init__(self, assistant_name="MIKEY", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, voice="", show_watermark=True, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             CustomizeOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(2, 8, 16, 248);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 8px;
             }}
         """)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 24, 18)
-        lay.setSpacing(8)
+        lay.setContentsMargins(22, 16, 22, 16)
+        lay.setSpacing(7)
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
             w = QLabel(txt); w.setAlignment(align)
@@ -310,38 +397,40 @@ class CustomizeOverlay(QWidget):
             w.setStyleSheet(f"color: {color}; background: transparent;")
             return w
 
-        _fs = (f"QLineEdit {{ background: #0c1626; color: {C.TEXT}; "
-               f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
-               f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
+        self._input_ok_css = (
+            f"QLineEdit {{ background: #0c1626; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
+            f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}"
+        )
+        self._input_bad_css = (
+            f"QLineEdit {{ background: #1f0e14; color: #ffd4d4; "
+            f"border: 1.5px solid #ff5c5c; border-radius: 3px; padding: 4px 8px; }}"
+        )
 
         lay.addWidget(_lbl("⚙  CUSTOMISE ASSISTANT", 12, True))
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
+        sep.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
         lay.addWidget(sep)
 
         lay.addWidget(_lbl("ASSISTANT NAME", 8, color=C.TEXT_DIM,
                             align=Qt.AlignmentFlag.AlignLeft))
         self._name_input = QLineEdit(assistant_name)
         self._name_input.setFont(hud_font(10))
-        self._name_input.setFixedHeight(32)
-        self._name_input.setStyleSheet(_fs)
+        self._name_input.setFixedHeight(30)
+        self._name_input.setStyleSheet(self._input_ok_css)
         lay.addWidget(self._name_input)
 
-        lay.addSpacing(4)
         lay.addWidget(_lbl("YOUR NAME  (leave blank for default sir / efendim)", 8,
                             color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
         self._user_input = QLineEdit(user_name)
-        self._user_input.setPlaceholderText("e.g.  Tony   (leave blank for auto)")
+        self._user_input.setPlaceholderText("e.g.  Praveen   (leave blank for auto)")
         self._user_input.setFont(hud_font(10))
-        self._user_input.setFixedHeight(32)
-        self._user_input.setStyleSheet(_fs)
+        self._user_input.setFixedHeight(30)
+        self._user_input.setStyleSheet(self._input_ok_css)
         lay.addWidget(self._user_input)
 
         # ── Assistant voice — Gemini prebuilt voices ─────────────────────────
-        # Names are language-neutral proper nouns, so the row reads the same in
-        # every locale. Selecting one and applying rebuilds the Live session.
         from memory.config_manager import AVAILABLE_VOICES, DEFAULT_VOICE
-        lay.addSpacing(4)
         lay.addWidget(_lbl("ASSISTANT VOICE  (Aoede / Kore = Female)", 8, color=C.TEXT_DIM,
                             align=Qt.AlignmentFlag.AlignLeft))
         self._sel_voice   = (voice or DEFAULT_VOICE)
@@ -369,10 +458,9 @@ class CustomizeOverlay(QWidget):
         lay.addLayout(voice_row)
         self._refresh_voice_btns()
 
-        # ── UI colour — colour wheel ─────────────────────────────────────────
-        lay.addSpacing(4)
+        # ── UI colour — advanced wheel, S/V sliders & 23 presets ─────────────
         clr_hdr = QHBoxLayout()
-        clr_hdr.addWidget(_lbl("UI COLOUR  —  drag the handle", 8,
+        clr_hdr.addWidget(_lbl("UI COLOUR  —  wheel, presets or #HEX", 8,
                                color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
         clr_hdr.addStretch()
         df_btn = QPushButton("DEFAULT")
@@ -390,26 +478,80 @@ class CustomizeOverlay(QWidget):
         clr_hdr.addWidget(df_btn)
         lay.addLayout(clr_hdr)
 
-        self._initial_color = (ui_color or DEFAULT_UI_COLOR).strip().lower()
+        self._initial_color = _normalize_hex(ui_color) or DEFAULT_UI_COLOR.lower()
         self._sel_color     = self._initial_color
         self.on_preview     = None   # callable(hex) — live preview; MainWindow wires it
 
+        wheel_box = QHBoxLayout()
+        wheel_box.setSpacing(12)
         self._wheel = HueWheel(self._sel_color)
-        wheel_row = QHBoxLayout()
-        wheel_row.addStretch(); wheel_row.addWidget(self._wheel); wheel_row.addStretch()
-        lay.addLayout(wheel_row)
+        wheel_box.addWidget(self._wheel)
         self._wheel.hue_picked.connect(self._on_wheel_pick)
         self._wheel.hue_committed.connect(self._on_wheel_commit)
 
+        sv_col = QVBoxLayout()
+        sv_col.setSpacing(5)
+        sv_col.addStretch()
+        sv_col.addWidget(_lbl("SATURATION", 7, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        self._sat_slider = QSlider(Qt.Orientation.Horizontal)
+        self._sat_slider.setRange(0, 100)
+        self._sat_slider.setValue(int(round(self._wheel.hsv()[1] * 100)))
+        self._sat_slider.valueChanged.connect(self._on_sv_changed)
+        sv_col.addWidget(self._sat_slider)
+        sv_col.addWidget(_lbl("BRIGHTNESS", 7, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        self._val_slider = QSlider(Qt.Orientation.Horizontal)
+        self._val_slider.setRange(0, 100)
+        self._val_slider.setValue(int(round(self._wheel.hsv()[2] * 100)))
+        self._val_slider.valueChanged.connect(self._on_sv_changed)
+        sv_col.addWidget(self._val_slider)
         self._hex_input = QLineEdit(self._sel_color)
-        self._hex_input.setPlaceholderText("#87ceeb   (custom hex colour)")
+        self._hex_input.setPlaceholderText("#000000 or #87ceeb")
         self._hex_input.setFont(hud_font(10))
         self._hex_input.setFixedHeight(28)
-        self._hex_input.setStyleSheet(_fs)
+        self._hex_input.setStyleSheet(self._input_ok_css)
         self._hex_input.textEdited.connect(self._on_hex_edited)
-        lay.addWidget(self._hex_input)
+        sv_col.addWidget(_lbl("HEX CODE  (#RGB / #RRGGBB)", 7, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        sv_col.addWidget(self._hex_input)
+        sv_col.addStretch()
+        wheel_box.addLayout(sv_col, 1)
+        lay.addLayout(wheel_box)
 
-        lay.addSpacing(6)
+        # Compact circular glassmorphism preset swatch grid (Pure Black FIRST)
+        from PyQt6.QtWidgets import QGridLayout
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self._preset_btns: dict[str, QPushButton] = {}
+        cols = 8
+        for idx, (cname, chex) in enumerate(COLOR_PRESETS):
+            sw = QPushButton()
+            sw.setFixedSize(26, 26)
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.setToolTip(f"{cname} — {chex.upper()}")
+            sw.setAccessibleName(f"{cname} preset {chex}")
+            sw.clicked.connect(lambda _=False, h=chex: self._set_color(h))
+            self._preset_btns[chex.lower()] = sw
+            grid.addWidget(sw, idx // cols, idx % cols)
+        lay.addLayout(grid)
+        self._refresh_presets()
+
+        # Dashboard-only Creator Watermark toggle (default ON, persists in config)
+        self._show_watermark = bool(show_watermark)
+        wm_row = QHBoxLayout()
+        wm_lbl = _lbl("CREATOR WATERMARK (DASHBOARD)", 8, color=C.TEXT_DIM,
+                      align=Qt.AlignmentFlag.AlignLeft)
+        wm_row.addWidget(wm_lbl, stretch=1)
+        self._wm_btn = QPushButton("ON" if self._show_watermark else "OFF")
+        self._wm_btn.setCheckable(True)
+        self._wm_btn.setChecked(self._show_watermark)
+        self._wm_btn.setFixedSize(62, 24)
+        self._wm_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._wm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._wm_btn.clicked.connect(self._toggle_watermark)
+        self._refresh_watermark_btn()
+        wm_row.addWidget(self._wm_btn)
+        lay.addLayout(wm_row)
+
+        lay.addSpacing(4)
         btn_row = QHBoxLayout(); btn_row.setSpacing(8)
 
         save_btn = QPushButton("▸  APPLY CHANGES")
@@ -464,45 +606,99 @@ class CustomizeOverlay(QWidget):
                 """)
 
     # ── colour flow ──────────────────────────────────────────────────────────
+    def _refresh_presets(self):
+        cur = (self._sel_color or "").lower()
+        for chex, btn in self._preset_btns.items():
+            active = (chex == cur)
+            border = "2.5px solid #00e5ff" if active else "1px solid rgba(255,255,255,0.28)"
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {chex}; border: {border}; border-radius: 13px; }}"
+                f"QPushButton:hover {{ border: 2px solid #ffffff; }}"
+            )
+
+    def _sync_sv_sliders(self):
+        _, s, v = self._wheel.hsv()
+        self._sat_slider.blockSignals(True)
+        self._val_slider.blockSignals(True)
+        self._sat_slider.setValue(int(round(s * 100)))
+        self._val_slider.setValue(int(round(v * 100)))
+        self._sat_slider.blockSignals(False)
+        self._val_slider.blockSignals(False)
+
     def _set_color(self, hx: str, update_wheel: bool = True, preview: bool = True):
-        """Updates the selected colour; hex box + wheel stay in sync, theme is live-previewed."""
-        self._sel_color = hx.strip().lower()
+        """Updates the selected colour; hex box, wheel, sliders & presets stay in sync."""
+        norm = _normalize_hex(hx)
+        if not norm:
+            return
+        self._sel_color = norm
         self._hex_input.blockSignals(True)
         self._hex_input.setText(self._sel_color)
+        self._hex_input.setStyleSheet(self._input_ok_css)
         self._hex_input.blockSignals(False)
         if update_wheel:
             self._wheel.set_color(self._sel_color)
+            self._sync_sv_sliders()
+        self._refresh_presets()
         if preview and self.on_preview:
             self.on_preview(self._sel_color)
 
-    def _on_wheel_pick(self, hx: str):
-        # While dragging: update the hex box, don't apply the theme yet
+    def _on_sv_changed(self):
+        self._wheel.set_sv(self._sat_slider.value() / 100.0, self._val_slider.value() / 100.0)
+        hx = self._wheel.color()
         self._sel_color = hx
         self._hex_input.blockSignals(True)
         self._hex_input.setText(hx)
+        self._hex_input.setStyleSheet(self._input_ok_css)
         self._hex_input.blockSignals(False)
+        self._refresh_presets()
+        if self.on_preview:
+            self.on_preview(hx)
+
+    def _on_wheel_pick(self, hx: str):
+        self._sel_color = hx
+        self._hex_input.blockSignals(True)
+        self._hex_input.setText(hx)
+        self._hex_input.setStyleSheet(self._input_ok_css)
+        self._hex_input.blockSignals(False)
+        self._refresh_presets()
 
     def _on_wheel_commit(self, hx: str):
-        # Handle released → live-preview the whole interface
         self._set_color(hx, update_wheel=False)
 
     def _on_hex_edited(self, text: str):
-        t = text.strip().lower()
-        if t.startswith("#") and len(t) == 7:
-            try:
-                int(t[1:], 16)
-            except ValueError:
-                return
-            self._set_color(t, update_wheel=True, preview=True)
+        norm = _normalize_hex(text)
+        if norm is None:
+            self._hex_input.setStyleSheet(self._input_bad_css)
+            return
+        self._hex_input.setStyleSheet(self._input_ok_css)
+        self._set_color(norm, update_wheel=True, preview=True)
 
     def _cancel(self):
-        # If a preview was applied, revert to the colour from launch
         if self.on_preview and self._sel_color != self._initial_color:
             self.on_preview(self._initial_color)
         self.hide()
 
+    def _toggle_watermark(self):
+        self._show_watermark = self._wm_btn.isChecked()
+        self._refresh_watermark_btn()
+        self.watermark_changed.emit(self._show_watermark)
+
+    def _refresh_watermark_btn(self):
+        on = bool(self._show_watermark)
+        self._wm_btn.setText("ON" if on else "OFF")
+        if on:
+            self._wm_btn.setStyleSheet(
+                f"QPushButton {{ background: {C.PRI_GHO}; color: {C.ACC}; "
+                f"border: 1px solid {C.ACC}; border-radius: 6px; }}"
+            )
+        else:
+            self._wm_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; "
+                f"border: 1px solid {C.BORDER}; border-radius: 6px; }}"
+            )
+
     def _save(self):
-        name = self._name_input.text().strip() or "JARVIS"
+        name = self._name_input.text().strip() or "MIKEY"
         user = self._user_input.text().strip()
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
@@ -872,10 +1068,10 @@ class AudioDeviceOverlay(_HudOverlay):
         self._level_seen.connect(self._on_level)
         self._test_result.connect(self._on_result)
 
-        self._in_box  = _row("MICROPHONE — what JARVIS hears you with",
+        self._in_box  = _row("MICROPHONE — what MIKEY hears you with",
                              "input", get_input_device())
         lay.addSpacing(4)
-        self._out_box = _row("SPEAKERS — what JARVIS talks through",
+        self._out_box = _row("SPEAKERS — what MIKEY talks through",
                              "output", get_output_device())
 
         # ── Output volume, beside the output device ──────────────────────────
@@ -1176,7 +1372,7 @@ class MemoryOverlay(_HudOverlay):
 
         from memory.memory_manager import all_entries_for_ui
 
-        hdr = QLabel("🧠  WHAT JARVIS REMEMBERS")
+        hdr = QLabel("🧠  WHAT MIKEY REMEMBERS")
         hdr.setFont(hud_font(12, QFont.Weight.Bold))
         hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         self._lay.addWidget(hdr)
@@ -1735,7 +1931,7 @@ class RemoteKeyOverlay(QWidget):
         if _blocked:
             warn = _lbl(
                 "⚠  Windows is blocking incoming connections to this copy of "
-                "Python, so your phone cannot reach this page. Restart JARVIS "
+                "Python, so your phone cannot reach this page. Restart MIKEY "
                 "and accept the Windows prompt, or remove the rules named "
                 + ", ".join(sorted({n for n, _ in _blocked}))
                 + " under Windows Defender Firewall → Inbound Rules.",
@@ -1874,7 +2070,7 @@ class RemoteKeyOverlay(QWidget):
         self._qr_label.setStyleSheet(
             "color: #00ff88; background: #001a0d; border-radius: 10px;"
         )
-        self._timer_lbl.setText("Phone connected — JARVIS ready")
+        self._timer_lbl.setText("Phone connected — MIKEY ready")
         self._timer_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
 
     def _refresh_key(self):

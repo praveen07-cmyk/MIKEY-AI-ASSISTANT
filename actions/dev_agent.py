@@ -39,22 +39,23 @@ def _coding_provider() -> str:
         return ""
 
 
-def _get_model(model_name: str = gemini.SMART):
-    """Planning and writing whole files — the reasoning tier, and a long
-    deadline because the answer is a source file rather than a sentence.
-
-    A coding model chosen in the panel is tried first, with the Gemini ladder
-    behind it. Its deadline is longer still: a reasoning model thinks before
-    it writes, and a whole file from one routinely takes past a minute."""
+def _get_model(model_name: str = gemini.SMART, role: str = "coder"):
+    """Role-aware model selector: planning, coding, UI design, debugging, and
+    review can use distinct timeouts and directives while sharing MIKEY's
+    Gemini -> OpenRouter -> Ollama fallback ladder."""
+    from core.dev_agent_quality import ROLE_CONFIG
+    rcfg = ROLE_CONFIG.get(role, ROLE_CONFIG["coder"])
     provider = _coding_provider()
+    timeout_ms = 180000 if provider else int(rcfg.get("timeout_ms", 60000))
 
     class _W:
         def generate_content(self, contents):
             resp = gemini.call(contents, tier=model_name,
-                               timeout_ms=180000 if provider else 60000,
+                               timeout_ms=timeout_ms,
                                provider=provider)
             if resp is None:
-                raise RuntimeError("every model on the ladder failed")
+                detail = gemini.last_ladder_errors()
+                raise RuntimeError(f"every model on the ladder failed ({detail})")
             return resp
 
     return _W()
@@ -872,6 +873,19 @@ def _scan(folder: Path) -> tuple[list[str], dict[str, str], dict[str, str]]:
     return tree, texts, outlines
 
 
+def _redact_for_context(text: str, rel: str) -> str:
+    """Redact any sensitive financial patterns in-memory before sending project
+    context to AI models (never modifies files on disk)."""
+    try:
+        from core.privacy_shield import scan_text as _ps_scan
+        res = _ps_scan(text, source=f"dev_agent:{rel}")
+        if res.blocked:
+            return res.redacted_text
+    except Exception:
+        pass
+    return text
+
+
 def _context(tree: list[str], texts: dict[str, str], budget: int,
              outlines: dict[str, str] | None = None) -> str:
     """The folder as the model sees it: the full list of paths, then as many
@@ -883,13 +897,14 @@ def _context(tree: list[str], texts: dict[str, str], budget: int,
         out.append(f"  … and {len(tree) - len(shown)} more")
     used, left_out = 0, []
     for rel in sorted(texts, key=lambda r: len(texts[r])):
-        body = texts[rel]
+        body = _redact_for_context(texts[rel], rel)
         if used + len(body) > budget:
             left_out.append(rel)
             continue
         out.append(f"\n===== {rel} =====\n{body}")
         used += len(body)
     for rel, outline in (outlines or {}).items():
+        outline = _redact_for_context(outline, rel)
         if used + len(outline) > budget:
             left_out.append(rel)
             continue
@@ -961,7 +976,7 @@ Rules:
 - If the request is unclear or impossible, return an empty "changes" list and explain in "summary".
 
 JSON:"""
-    resp = _get_model(MODEL_PLANNER).generate_content(prompt)
+    resp = _get_model(MODEL_PLANNER, role="planner").generate_content(prompt)
     return _json_object(resp.text)
 
 
@@ -1214,6 +1229,8 @@ def _test_and_fix(folder: Path, written: dict[str, str], changes: list,
         return {}
     stack = stack or detect_stack(folder)
     originals = originals or {}
+    from core.dev_agent_quality import DebugAttemptTracker
+    tracker = DebugAttemptTracker(max_attempts_per_file=_TEST_ROUNDS + 1)
     _update("testing")
     problems: dict[str, str] = {}
     for round_no in range(_TEST_ROUNDS + 1):
@@ -1259,6 +1276,11 @@ def _test_and_fix(folder: Path, written: dict[str, str], changes: list,
             if why:
                 _log(player, f"Kept the previous {rel}: {why}.")
                 continue
+            can_apply, reason_or_fp = tracker.can_apply(rel, p, new)
+            if not can_apply:
+                _log(player, f"Debug loop guard: {reason_or_fp}")
+                continue
+            tracker.record(rel, p, new, resolved=False)
             (folder / rel).write_text(new, encoding="utf-8", newline="")
             written[rel] = new
             _update(file=rel, file_state="done")

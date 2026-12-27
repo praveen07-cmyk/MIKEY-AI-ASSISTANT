@@ -1,4 +1,6 @@
+import copy
 import json
+import os
 import re
 from datetime import datetime
 from threading import Lock
@@ -15,6 +17,8 @@ def get_base_dir() -> Path:
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
 _lock            = Lock()
+_mem_cache: dict | None = None
+_mem_cache_mtime: float = -1.0
 MAX_VALUE_LENGTH = 380
 
 # ── Why there are two very different numbers here ────────────────────────────
@@ -55,17 +59,36 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
+def _sanitize_memory_value(val):
+    if not isinstance(val, str):
+        return val
+    try:
+        from core.privacy_shield import scan_text
+        ps = scan_text(val, source="memory_manager")
+        if ps.blocked:
+            return ps.redacted_text
+    except Exception:
+        pass
+    return val
+
+
 def load_memory() -> dict:
+    global _mem_cache, _mem_cache_mtime
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
         try:
+            mtime = MEMORY_PATH.stat().st_mtime
+            if _mem_cache is not None and mtime == _mem_cache_mtime:
+                return copy.deepcopy(_mem_cache)
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 base = _empty_memory()
                 for key in base:
                     if key not in data:
                         data[key] = {}
+                _mem_cache = copy.deepcopy(data)
+                _mem_cache_mtime = mtime
                 return data
             return _empty_memory()
         except Exception as e:
@@ -117,20 +140,28 @@ def _trim_to_limit(memory: dict) -> dict:
     return memory
 
 def save_memory(memory: dict) -> None:
+    global _mem_cache, _mem_cache_mtime
     if not isinstance(memory, dict):
         return
     memory = _trim_to_limit(memory)
     MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(memory, indent=2, ensure_ascii=False)
+    tmp_path = MEMORY_PATH.with_suffix(".tmp")
     with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, MEMORY_PATH)
+        _mem_cache = copy.deepcopy(memory)
+        try:
+            _mem_cache_mtime = MEMORY_PATH.stat().st_mtime
+        except OSError:
+            _mem_cache_mtime = -1.0
 
 
 def _truncate_value(val: str) -> str:
-    if isinstance(val, str) and len(val) > MAX_VALUE_LENGTH:
-        return val[:MAX_VALUE_LENGTH].rstrip() + "…"
+    if isinstance(val, str):
+        val = _sanitize_memory_value(val)
+        if len(val) > MAX_VALUE_LENGTH:
+            return val[:MAX_VALUE_LENGTH].rstrip() + "…"
     return val
 
 
@@ -160,6 +191,15 @@ def _recursive_update(target: dict, updates: dict) -> bool:
 def update_memory(memory_update: dict) -> dict:
     if not isinstance(memory_update, dict) or not memory_update:
         return load_memory()
+    # Zero Financial Data Access: never store financial secrets in memory.
+    try:
+        from core.privacy_shield import sanitize_structure
+        clean_update, blocked, cats = sanitize_structure(memory_update, source="memory_store")
+        if blocked:
+            print(f"[PrivacyShield] Blocked financial data from memory storage (categories={cats})")
+            memory_update = clean_update
+    except Exception:
+        pass
     memory = load_memory()
     if _recursive_update(memory, memory_update):
         save_memory(memory)

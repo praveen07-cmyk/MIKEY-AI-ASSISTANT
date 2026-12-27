@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.github_manager import GitHubManager
+from gui.liquid_glass import glass_dialog_qss
 from gui.style import btn_css, hud_font, mono_font, px_font
 from gui.theme import C
 
@@ -41,16 +42,7 @@ class GitHubManagerDialog(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
         self.setObjectName("GitHubManagerDialog")
-        self.setStyleSheet(
-            f"#GitHubManagerDialog {{ background: {C.PANEL}; border: 2px solid {C.BORDER_B}; border-radius: 10px; }}"
-            f"QTabWidget::pane {{ border: 1px solid {C.BORDER_A}; background: {C.DARK}; border-radius: 6px; }}"
-            f"QTabBar::tab {{ background: {C.PANEL2}; color: {C.TEXT_DIM}; padding: 7px 12px; "
-            f"border: 1px solid {C.BORDER}; border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; }}"
-            f"QTabBar::tab:selected {{ background: {C.DARK}; color: {C.PRI}; border-color: {C.BORDER_B}; }}"
-            f"QScrollBar:vertical {{ background: {C.DARK}; width: 8px; border-radius: 4px; }}"
-            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 24px; border-radius: 4px; }}"
-            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
-        )
+        self.setStyleSheet(glass_dialog_qss())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)

@@ -353,7 +353,7 @@ def open_app(parameters=None, response=None, player=None,
 
     launcher_name = appidentity.launcher_name(spoken)
     before = appidentity.snapshot()
-    _log(player, f"JARVIS: Opening {spoken}…")
+    _log(player, f"MIKEY: Opening {spoken}…")
 
     threading.Thread(
         target=_launch_and_verify,

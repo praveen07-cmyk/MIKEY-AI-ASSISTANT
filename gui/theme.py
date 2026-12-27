@@ -93,10 +93,10 @@ def _read_full_config() -> dict:
         return {}
 
 
-# Single source of truth for the release name — the window title, the header
-# badge and the readme must never disagree again.
-APP_VERSION  = "MARK LVII"
-APP_PROTOCOL = APP_VERSION.split()[-1]
+# Single source of truth for the official app branding — window title, header,
+# and status strip stay consistent everywhere.
+APP_VERSION  = "AI ASSISTANT"
+APP_PROTOCOL = "MIKEY"
 
 _DEFAULT_W, _DEFAULT_H = 980, 700
 _MIN_W,     _MIN_H     = 820, 580
@@ -130,11 +130,11 @@ class C:
     BAR_BG    = "#0d1626"
 
 
-# Keys tied to the accent colour — status colours (ACC, GREEN, RED…) stay fixed
+# Keys tied to the accent colour — status semantics (GREEN, RED, MUTED_C) stay fixed.
 _HUE_LINKED = (
     "BG", "PANEL", "PANEL2", "BORDER", "BORDER_B", "BORDER_A",
-    "PRI", "PRI_DIM", "PRI_GHO", "TEXT", "TEXT_DIM", "TEXT_MED",
-    "WHITE", "DARK", "BAR_BG",
+    "PRI", "PRI_DIM", "PRI_GHO", "ACC", "ACC2",
+    "TEXT", "TEXT_DIM", "TEXT_MED", "WHITE", "DARK", "BAR_BG",
 )
 _PALETTE_DEFAULTS: dict[str, str] = {k: getattr(C, k) for k in _HUE_LINKED}
 
@@ -143,14 +143,16 @@ DEFAULT_UI_COLOR = _PALETTE_DEFAULTS["PRI"]
 
 def apply_ui_accent(accent_hex: str) -> bool:
     """
-    Re-derives the whole teal-family palette from the chosen accent colour
-    (hue shift — brightness/saturation ratios are preserved, design stays intact).
-    Painted elements (HUD, waveform, metrics) pick up the new colour on the next
-    frame; stylesheet-based panels pick it up when they are rebuilt.
+    Re-derives the entire Liquid Glass palette (including ACC/ACC2 glow,
+    neutral obsidian black, charcoal, silver, white, and all chromatic hues).
+    Painted elements (Liquid Glass backdrop, cards, header, gauges, rings) read
+    class C live on every paint; stylesheet widgets update via retheme_all_widgets().
     """
     import colorsys
 
     accent_hex = (accent_hex or "").strip().lower()
+    if accent_hex.startswith("#") and len(accent_hex) == 4:
+        accent_hex = "#" + "".join(ch * 2 for ch in accent_hex[1:])
     if not (accent_hex.startswith("#") and len(accent_hex) == 7):
         return False
     try:
@@ -158,22 +160,58 @@ def apply_ui_accent(accent_hex: str) -> bool:
     except ValueError:
         return False
 
+    if accent_hex == _PALETTE_DEFAULTS["PRI"].lower():
+        for k, v in _PALETTE_DEFAULTS.items():
+            setattr(C, k, v)
+        return True
+
     def _hsv(h: str) -> tuple[float, float, float]:
         r = int(h[1:3], 16) / 255
         g = int(h[3:5], 16) / 255
         b = int(h[5:7], 16) / 255
         return colorsys.rgb_to_hsv(r, g, b)
 
-    base_h            = _hsv(_PALETTE_DEFAULTS["PRI"])[0]
-    acc_h, acc_s, _av = _hsv(accent_hex)
-    dh   = acc_h - base_h
-    grey = acc_s < 0.08   # near-grey accent → the whole theme is desaturated
+    base_h             = _hsv(_PALETTE_DEFAULTS["PRI"])[0]
+    acc_h, acc_s, acc_v = _hsv(accent_hex)
 
+    # Pure Black / Midnight Black / Dark Charcoal -> true obsidian neutral theme
+    if acc_s < 0.08 and acc_v < 0.22:
+        neutral = {
+            "BG": "#030305", "DARK": "#010102", "PANEL": "#0c0c10", "PANEL2": "#16161c",
+            "BAR_BG": "#09090d", "BORDER": "#262630", "BORDER_A": "#3c3c4a", "BORDER_B": "#98a2b3",
+            "PRI": "#d0d5dd", "PRI_DIM": "#7d8594", "PRI_GHO": "#17191f",
+            "ACC": "#e4e7ec", "ACC2": "#f2f4f7",
+            "TEXT": "#f2f4f7", "TEXT_DIM": "#7f8794", "TEXT_MED": "#cbd5e1", "WHITE": "#ffffff",
+        }
+        for k, v in neutral.items():
+            setattr(C, k, v)
+        return True
+
+    # White / Silver / Grey -> clean graphite-titanium neutral theme
+    if acc_s < 0.08:
+        neutral = {
+            "BG": "#0c0e12", "DARK": "#08090c", "PANEL": "#151820", "PANEL2": "#1f2430",
+            "BAR_BG": "#10131a", "BORDER": "#333947", "BORDER_A": "#525b70", "BORDER_B": "#e2e8f0",
+            "PRI": "#e2e8f0", "PRI_DIM": "#94a3b8", "PRI_GHO": "#232834",
+            "ACC": accent_hex if acc_v > 0.65 else "#cbd5e1", "ACC2": "#f8fafc",
+            "TEXT": "#f8fafc", "TEXT_DIM": "#94a3b8", "TEXT_MED": "#e2e8f0", "WHITE": "#ffffff",
+        }
+        for k, v in neutral.items():
+            setattr(C, k, v)
+        return True
+
+    dh = acc_h - base_h
+    sat_scale = max(0.75, min(1.18, acc_s / 0.85)) if acc_s > 0.1 else 0.2
     for key, hex0 in _PALETTE_DEFAULTS.items():
         h, s, v = _hsv(hex0)
-        if grey:
-            s *= 0.15
-        r, g, b = colorsys.hsv_to_rgb((h + dh) % 1.0, s, v)
+        new_s = min(1.0, s * sat_scale)
+        # Keep text crisp and legible regardless of accent hue
+        if key in ("TEXT", "WHITE"):
+            new_s = min(0.16, new_s)
+        elif key == "ACC":
+            new_s = max(0.82, min(1.0, acc_s))
+            v = max(0.88, v)
+        r, g, b = colorsys.hsv_to_rgb((h + dh) % 1.0, new_s, v)
         setattr(C, key, "#{:02x}{:02x}{:02x}".format(
             int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5)))
     return True
@@ -186,13 +224,16 @@ def current_palette() -> dict[str, str]:
 
 def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
     """
-    LIVE full theme change. Replaces the old palette colours with the new ones
-    in EVERY widget's stylesheet across the app and repaints them. This way the
-    colour change applies INSTANTLY across the whole interface — panels, buttons,
-    borders included — not just the painted elements. No restart needed.
+    LIVE full theme change. Replaces the old palette colours (case-insensitively)
+    in EVERY widget's stylesheet across the app and forces a clean repaint.
     """
-    mapping = {old[k].lower(): new[k].lower()
-               for k in old if old[k].lower() != new.get(k, old[k]).lower()}
+    mapping: dict[str, str] = {}
+    for k in old:
+        o = old[k].lower()
+        n = new.get(k, old[k]).lower()
+        if o != n:
+            mapping[o] = n
+            mapping[o.upper()] = n
     if not mapping:
         return
     app = QApplication.instance()

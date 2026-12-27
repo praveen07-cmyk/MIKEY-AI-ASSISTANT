@@ -20,11 +20,27 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Generator
 
 import requests
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: requests.Session | None = None
+_CFG_CACHE_LOCK = threading.Lock()
+_CFG_CACHE_DATA: dict | None = None
+_CFG_CACHE_MTIME: float = -1.0
+
+
+def _get_http_session() -> requests.Session:
+    """Shared keep-alive HTTP session to avoid repeated TCP/TLS handshakes."""
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            _HTTP_SESSION = requests.Session()
+        return _HTTP_SESSION
 
 # Matches a sentence boundary: [.!?] followed by whitespace, or a blank line.
 # Avoids splitting on decimals (3.5) because those have no space after the dot.
@@ -53,8 +69,18 @@ def get_llm_provider() -> str:
 
 
 def _load_config() -> dict:
+    """mtime-cached read of config/api_keys.json to avoid redundant disk I/O."""
+    global _CFG_CACHE_DATA, _CFG_CACHE_MTIME
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        mtime = CONFIG_PATH.stat().st_mtime
+        with _CFG_CACHE_LOCK:
+            if _CFG_CACHE_DATA is not None and mtime == _CFG_CACHE_MTIME:
+                return _CFG_CACHE_DATA
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        with _CFG_CACHE_LOCK:
+            _CFG_CACHE_DATA = data if isinstance(data, dict) else {}
+            _CFG_CACHE_MTIME = mtime
+            return _CFG_CACHE_DATA
     except Exception:
         return {}
 
@@ -73,7 +99,7 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
         # by the user — we just check if they're reachable.
         health = f"{url}/v1/models"
         try:
-            ok = requests.get(health, timeout=5).status_code == 200
+            ok = _get_http_session().get(health, timeout=5).status_code == 200
             if ok:
                 print(f"[LLM] OpenAI-compatible server reachable at {url}")
             else:
@@ -91,35 +117,22 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
 
     def _is_up() -> bool:
         try:
-            return requests.get(health, timeout=3).status_code == 200
+            return _get_http_session().get(health, timeout=3).status_code == 200
         except Exception:
             return False
 
     if _is_up():
         return True
 
-    print("[LLM] Ollama not running — launching 'ollama serve'…")
+    print("[LLM] Ollama not running — launching via offline_mode.start_ollama_server()…")
     try:
-        kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.Popen(["ollama", "serve"], **kwargs)
-    except FileNotFoundError:
-        print("[LLM] 'ollama' command not found. Install Ollama from https://ollama.com")
-        return False
+        from core.offline_mode import start_ollama_server
+        ok, msg = start_ollama_server(url=url, timeout=float(timeout))
+        print(f"[LLM] {msg}")
+        return ok
     except Exception as e:
         print(f"[LLM] Could not launch Ollama: {e}")
         return False
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(1.0)
-        if _is_up():
-            print("[LLM] Ollama started successfully.")
-            return True
-
-    print("[LLM] Ollama did not respond within the timeout.")
-    return False
 
 
 def warmup_model(system_prompt: str | None = None) -> bool:
@@ -156,7 +169,7 @@ def warmup_model(system_prompt: str | None = None) -> bool:
             "max_tokens": 1,
         }
         try:
-            resp = requests.post(f"{url}/v1/chat/completions", json=payload, timeout=180)
+            resp = _get_http_session().post(f"{url}/v1/chat/completions", json=payload, timeout=180)
             resp.raise_for_status()
             print(f"[LLM] '{model}' ready (OpenAI-compatible server).")
             return True
@@ -175,7 +188,7 @@ def warmup_model(system_prompt: str | None = None) -> bool:
         "options":    {"num_predict": 1, "num_gpu": 99},
     }
     try:
-        resp = requests.post(f"{url}/api/chat", json=payload, timeout=180)
+        resp = _get_http_session().post(f"{url}/api/chat", json=payload, timeout=180)
         resp.raise_for_status()
         print(f"[LLM] '{model}' loaded and KV cache primed.")
         return True
@@ -195,7 +208,7 @@ def check_model_available(log: Callable | None = None) -> bool:
 
     url, model = get_llm_settings()
     try:
-        resp = requests.get(f"{url}/api/tags", timeout=5)
+        resp = _get_http_session().get(f"{url}/api/tags", timeout=5)
         resp.raise_for_status()
         pulled = [m.get("name", "") for m in resp.json().get("models", [])]
         model_base = model.split(":")[0]
@@ -226,19 +239,216 @@ def get_llm_settings() -> tuple[str, str]:
     return url, model
 
 
+def _get_auto_mode() -> dict:
+    """Delegate Offline/Online routing strictly to `core.offline_mode`."""
+    try:
+        from core.offline_mode import select_active_mode
+        return select_active_mode().to_dict()
+    except Exception as e:
+        return {"mode": "online", "provider": "openrouter", "model": "openrouter/free", "reason": str(e)}
+
+
+def _call_online_fallback(messages: list, timeout: int = 35) -> tuple[bool, str, str]:
+    """
+    Supervised online chat fallback reusing existing MIKEY integrations:
+      - Selects provider ordering via `MasterSupervisor` + `ProviderCircuitRegistry`
+      - Skips circuit-open providers automatically
+      - Never includes ElevenLabs in LLM provider ranking
+      - Records real success/failure latency to the circuit breaker
+      - Runs selective `verify_response()` on non-simple replies with at most one
+        bounded fallback attempt to the next healthy provider
+    Preserves Privacy Shield before any external transmission.
+    Returns (ok, text, provider_or_error).
+    """
+    try:
+        from core.privacy_shield import scan_text as _ps_scan
+        joined = "\n".join(str(m.get("content") or "") for m in messages if isinstance(m, dict))
+        ps = _ps_scan(joined, source="llm_client")
+        if ps.blocked:
+            return False, "", ps.alert
+    except Exception:
+        pass
+
+    # Extract last user message for supervisor planning & selective verification
+    last_user = ""
+    for m in reversed(messages or []):
+        if isinstance(m, dict) and str(m.get("role", "")).lower() == "user" and m.get("content"):
+            last_user = str(m["content"]).strip()
+            break
+
+    # Default ordering: OpenRouter -> Gemini (ElevenLabs strictly excluded)
+    provider_order = ["openrouter", "gemini"]
+    needs_verify = False
+    is_research = False
+    reg = None
+    try:
+        from core.master_supervisor import get_master_supervisor
+        from core.stability_engine import get_circuit_registry
+        reg = get_circuit_registry()
+        sp = get_master_supervisor().plan(last_user, internet_available=True, ollama_available=False)
+        needs_verify = bool(sp.needs_verification)
+        is_research = (sp.agent == "research")
+        planned = [sp.model_choice.provider] + [p for p, _ in sp.model_choice.fallbacks]
+        ordered = [p for p in planned if p in ("openrouter", "gemini")]
+        for p in ("openrouter", "gemini"):
+            if p not in ordered and reg.can_call(p):
+                ordered.append(p)
+        if ordered:
+            provider_order = ordered
+    except Exception:
+        pass
+
+    def _invoke(prov: str) -> tuple[bool, str, str]:
+        t0 = time.perf_counter()
+        if prov == "openrouter":
+            try:
+                from core.ai_dev_hub import _get_provider_key, _read_dotenv_key, call_openrouter_chat
+                import os
+                key = _get_provider_key("openrouter")
+                if not key:
+                    return False, "", "openrouter: no API key"
+                model = (os.environ.get("OPENROUTER_MODEL") or _read_dotenv_key("OPENROUTER_MODEL") or "nvidia/nemotron-3.5-super-vl:free").strip()
+                base = (os.environ.get("OPENROUTER_BASE_URL") or _read_dotenv_key("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+                res = call_openrouter_chat(
+                    messages=messages,
+                    key=key,
+                    model=model,
+                    base_url=base,
+                    max_tokens=384,
+                    timeout=float(min(timeout, 45)),
+                    max_empty_retries=2,
+                )
+                # Automatic secondary free-model fallback before failing over to Gemini
+                if not (res.get("ok") and str(res.get("text") or "").strip()) and model != "openrouter/free":
+                    res = call_openrouter_chat(
+                        messages=messages,
+                        key=key,
+                        model="openrouter/free",
+                        base_url=base,
+                        max_tokens=384,
+                        timeout=float(min(timeout, 45)),
+                        max_empty_retries=1,
+                    )
+                dt = (time.perf_counter() - t0) * 1000.0
+                if res.get("ok") and str(res.get("text") or "").strip():
+                    if reg is not None:
+                        reg.record_success("openrouter", dt)
+                    try:
+                        from core.provider_failover import record_active_provider
+                        record_active_provider("openrouter", str(res.get("model") or model), False)
+                    except Exception:
+                        pass
+                    return True, str(res["text"]).strip(), "openrouter"
+                err = str(res.get("error") or res.get("error_code") or "empty")
+                if reg is not None:
+                    reg.record_failure("openrouter", err, dt)
+                return False, "", f"openrouter: {err}"
+            except Exception as e:
+                dt = (time.perf_counter() - t0) * 1000.0
+                if reg is not None:
+                    reg.record_failure("openrouter", f"{type(e).__name__}: {e}", dt)
+                return False, "", f"openrouter: {type(e).__name__}"
+
+        if prov == "gemini":
+            try:
+                from core import gemini
+                prompt = "\n\n".join(
+                    f"{m.get('role', 'user').upper()}: {m.get('content', '')}"
+                    for m in messages if isinstance(m, dict) and m.get("content")
+                )
+                out = gemini.text(prompt, tier=gemini.FAST)
+                dt = (time.perf_counter() - t0) * 1000.0
+                if out and str(out).strip():
+                    if reg is not None:
+                        reg.record_success("gemini", dt)
+                    try:
+                        from core.provider_failover import record_active_provider
+                        record_active_provider("gemini", "gemini-fast", True)
+                    except Exception:
+                        pass
+                    return True, str(out).strip(), "gemini"
+                if reg is not None:
+                    reg.record_failure("gemini", "empty response", dt)
+                return False, "", "gemini: empty response"
+            except Exception as e:
+                dt = (time.perf_counter() - t0) * 1000.0
+                if reg is not None:
+                    reg.record_failure("gemini", f"{type(e).__name__}: {e}", dt)
+                return False, "", f"gemini: {type(e).__name__}"
+
+        return False, "", f"{prov}: unsupported provider"
+
+    errors: list[str] = []
+    best_unverified: tuple[str, str] | None = None
+    for prov in provider_order:
+        if reg is not None and not reg.can_call(prov):
+            errors.append(f"{prov}: circuit open (skipped)")
+            continue
+        ok, text, info = _invoke(prov)
+        if not ok:
+            errors.append(info)
+            continue
+        # Selective verification on non-simple responses
+        if needs_verify or "```" in text:
+            try:
+                from core.accuracy_engine import verify_response
+                vr = verify_response(
+                    last_user,
+                    text,
+                    require_sources=is_research,
+                    skip_simple=not needs_verify,
+                )
+                if not vr.valid:
+                    # Privacy shield or syntax issue — keep redacted fallback and try next healthy provider once
+                    if best_unverified is None:
+                        best_unverified = (vr.redacted_response or text, prov)
+                    errors.append(f"{prov}: verification failed ({'; '.join(vr.issues[:2])})")
+                    continue
+                return True, vr.redacted_response or text, prov
+            except Exception:
+                return True, text, prov
+        return True, text, prov
+
+    if best_unverified is not None:
+        return True, best_unverified[0], f"{best_unverified[1]} (unverified)"
+    return False, "", " | ".join(errors) or "Online fallback failed."
+
+
 def call_llm(
     messages: list,
     tools:    list | None = None,
     timeout:  int = 120,
 ) -> dict:
     """
-    Non-streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
+    Non-streaming chat request.  Uses `core.offline_mode.select_active_mode()`
+    to route to local Ollama (when E: is healthy & Ollama ready) or online
+    fallback (OpenRouter -> Gemini).
 
     Returns:
         {"content": str, "tool_calls": list}
     """
     url, model = get_llm_settings()
     provider   = get_llm_provider()
+
+    if provider == "ollama":
+        dec = _get_auto_mode()
+        inet_up = dec.get("internet_available", True)
+        if dec.get("mode") != "offline":
+            ok, txt, info = _call_online_fallback(messages, timeout=min(timeout, 45))
+            if ok:
+                return {"content": txt, "tool_calls": []}
+            raise RuntimeError(f"Online fallback failed ({dec.get('reason', '')}): {info}")
+        # Strictly offline: NEVER call cloud APIs. Use local Ollama directly.
+        if not dec.get("ollama_running"):
+            if not ensure_ollama_running(timeout=12):
+                raise RuntimeError(
+                    "Offline — Local AI Unavailable. Start Ollama from E:\\Ollama\\ollama.exe (or click Start Ollama)."
+                )
+        if model == _DEFAULTS["llm_model"] and dec.get("model"):
+            model = str(dec["model"])
+        elif model == _DEFAULTS["llm_model"]:
+            model = "qwen2.5:3b"
+        _ = inet_up
 
     if provider == "openai":
         endpoint = f"{url}/v1/chat/completions"
@@ -252,7 +462,7 @@ def call_llm(
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
-            resp = requests.post(endpoint, json=payload, timeout=timeout)
+            resp = _get_http_session().post(endpoint, json=payload, timeout=timeout)
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
@@ -292,7 +502,7 @@ def call_llm(
         payload["tools"] = tools
 
     try:
-        resp = requests.post(endpoint, json=payload, timeout=timeout)
+        resp = _get_http_session().post(endpoint, json=payload, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
         msg  = data.get("message", {})
@@ -301,23 +511,16 @@ def call_llm(
             "tool_calls": msg.get("tool_calls") or [],
         }
     except requests.exceptions.ConnectionError as e:
-        print(f"[LLM] ConnectionError — trying to restart Ollama… ({e})")
-        if ensure_ollama_running():
-            try:
-                resp = requests.post(endpoint, json=payload, timeout=timeout)
-                resp.raise_for_status()
-                data = resp.json()
-                msg  = data.get("message", {})
-                return {
-                    "content":    (msg.get("content") or "").strip(),
-                    "tool_calls": msg.get("tool_calls") or [],
-                }
-            except Exception:
-                pass
-        raise RuntimeError(
-            f"Cannot connect to Ollama at {url}. "
-            "Make sure Ollama is installed and run: ollama serve"
-        )
+        dec_err = _get_auto_mode()
+        if not dec_err.get("internet_available", True):
+            raise RuntimeError(
+                "Offline — Local AI Unavailable. Start Ollama from E:\\Ollama\\ollama.exe (no cloud API called)."
+            )
+        print(f"[LLM] ConnectionError — trying online fallback… ({e})")
+        ok, txt, info = _call_online_fallback(messages, timeout=min(timeout, 45))
+        if ok:
+            return {"content": txt, "tool_calls": []}
+        raise RuntimeError(f"Cannot connect to Ollama at {url} and online fallback failed: {info}")
     except requests.exceptions.Timeout:
         raise RuntimeError("Ollama request timed out after 120 s.")
     except requests.exceptions.HTTPError as e:
@@ -347,23 +550,31 @@ def call_llm_text(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
+    dec = _get_auto_mode()
+    if dec.get("mode") != "offline":
+        ok, txt, info = _call_online_fallback(messages, timeout=min(timeout, 45))
+        if ok:
+            return txt
+        raise RuntimeError(f"Online fallback failed ({dec.get('reason', '')}): {info}")
+    if m == _DEFAULTS["llm_model"] and dec.get("model"):
+        m = str(dec["model"])
+
     payload = {"model": m, "messages": messages, "stream": False, "keep_alive": -1, "options": {"num_predict": 600}}
 
     try:
-        resp = requests.post(endpoint, json=payload, timeout=timeout)
+        resp = _get_http_session().post(endpoint, json=payload, timeout=timeout)
         resp.raise_for_status()
         return (resp.json().get("message", {}).get("content") or "").strip()
     except requests.exceptions.ConnectionError:
-        if ensure_ollama_running():
-            try:
-                resp = requests.post(endpoint, json=payload, timeout=timeout)
-                resp.raise_for_status()
-                return (resp.json().get("message", {}).get("content") or "").strip()
-            except Exception:
-                pass
+        if not dec.get("internet_available", True):
+            raise RuntimeError(
+                "Offline — Local AI Unavailable. Start Ollama from E:\\Ollama\\ollama.exe (no cloud API called)."
+            )
+        ok, txt, info = _call_online_fallback(messages, timeout=min(timeout, 45))
+        if ok:
+            return txt
         raise RuntimeError(
-            f"Cannot connect to Ollama at {url}. "
-            "Make sure Ollama is installed and run: ollama serve"
+            f"Cannot connect to Ollama at {url} and online fallback failed: {info}"
         )
     except Exception as e:
         raise RuntimeError(f"LLM text call failed: {e}")
@@ -394,7 +605,7 @@ def _stream_openai(
         payload["tool_choice"] = "auto"
 
     try:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with _get_http_session().post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             full_content = ""
             buf          = ""
@@ -505,7 +716,21 @@ def call_llm_stream(
         yield from _stream_openai(messages, tools, timeout)
         return
 
+    dec = _get_auto_mode()
+    if dec.get("mode") != "offline":
+        ok, txt, info = _call_online_fallback(messages, timeout=min(timeout, 45))
+        if ok:
+            for sent in _SENT_END.split(txt):
+                s = sent.strip()
+                if s:
+                    yield {"type": "sentence", "text": s}
+            yield {"type": "done", "content": txt, "tool_calls": []}
+            return
+        raise RuntimeError(f"Online fallback failed ({dec.get('reason', '')}): {info}")
+
     url, model = get_llm_settings()
+    if model == _DEFAULTS["llm_model"] and dec.get("model"):
+        model = str(dec["model"])
     endpoint   = f"{url}/api/chat"
 
     payload: dict = {
@@ -521,7 +746,7 @@ def call_llm_stream(
         payload["tools"] = tools
 
     def _do_stream() -> Generator[dict, None, None]:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with _get_http_session().post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             full_content = ""
             tool_calls:  list = []

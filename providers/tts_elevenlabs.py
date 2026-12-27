@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from importlib.util import find_spec
 from typing import AsyncIterator
@@ -42,14 +43,51 @@ from .base import DEFAULT_CAPS, Field
 
 API = "https://api.elevenlabs.io/v1"
 
+DEFAULT_VOICE_ID = "cgSgspJ2msm6clMCkdW9"      # Jessica - Playful, Bright, Warm
+DEFAULT_VOICE_NAME = "Jessica"
+
+# Emotion-aware voice tuning presets for MIKEY's soft female companion voice (Jessica).
+EMOTION_PRESETS: dict[str, dict] = {
+    "normal":     {"stability": 0.40, "similarity_boost": 0.75, "style": 0.20, "speed": 0.90},
+    "supportive": {"stability": 0.48, "similarity_boost": 0.78, "style": 0.25, "speed": 0.90},
+    "technical":  {"stability": 0.58, "similarity_boost": 0.80, "style": 0.12, "speed": 0.94},
+    "cheerful":   {"stability": 0.36, "similarity_boost": 0.75, "style": 0.30, "speed": 0.94},
+    "calm_error": {"stability": 0.52, "similarity_boost": 0.78, "style": 0.12, "speed": 0.90},
+    "serious":    {"stability": 0.62, "similarity_boost": 0.80, "style": 0.08, "speed": 0.90},
+}
+
+_TANGLISH_MARKERS = frozenset({
+    "enna", "epdi", "eppadi", "naan", "unga", "unna", "bro", "machan", "panren",
+    "panreenga", "irukku", "iruku", "illai", "illa", "sollu", "sollunga", "vanakkam",
+    "nandri", "romba", "seri", "aama", "panna", "pannunga", "vaanga", "ponga", "thambi",
+    "anna", "akka", "ippo", "appro", "konjam", "nalla", "super", "da", "di", "la", "nu",
+})
+
+
+def detect_speech_language(text: str) -> str:
+    """Detect script/style locally without translating: tamil | mixed | tanglish | english."""
+    raw = (text or "").strip()
+    if not raw:
+        return "english"
+    has_tamil_script = any("\u0B80" <= ch <= "\u0BFF" for ch in raw)
+    has_latin = any("a" <= ch.lower() <= "z" for ch in raw)
+    if has_tamil_script and has_latin:
+        return "mixed"
+    if has_tamil_script:
+        return "tamil"
+    words = set(re.findall(r"[A-Za-z']+", raw.lower()))
+    if words & _TANGLISH_MARKERS:
+        return "tanglish"
+    return "english"
+
 # Latency first. This is a conversation: a voice that arrives half a second
 # sooner is worth more here than one that is slightly richer, and the flash
 # models are multilingual too. The higher-quality models stay available for
 # anybody who would rather have them.
 MODELS = (
-    "eleven_flash_v2_5",        # fastest, multilingual
+    "eleven_multilingual_v2",   # best quality & natural Tamil/English/Tanglish
     "eleven_turbo_v2_5",        # a little richer, still quick
-    "eleven_multilingual_v2",   # best quality, slowest
+    "eleven_flash_v2_5",        # fastest, multilingual
 )
 DEFAULT_MODEL = MODELS[0]
 
@@ -86,11 +124,17 @@ def _match_voice(wanted: str, voices: list[tuple[str, str]]) -> str:
 
 class ElevenLabsTTS:
     def __init__(self, cfg: dict):
-        self.key = (cfg.get("api_key") or "").strip()
-        self.voice_id = (cfg.get("voice_id") or "").strip()
+        # Environment variables take priority over config/api_keys.json;
+        # defaults cleanly to Jessica (cgSgspJ2msm6clMCkdW9).
+        self.key = (os.environ.get("ELEVENLABS_API_KEY") or cfg.get("api_key") or "").strip()
+        self.voice_id = (os.environ.get("ELEVENLABS_VOICE_ID") or cfg.get("voice_id") or DEFAULT_VOICE_ID).strip()
         self.model = (cfg.get("model") or DEFAULT_MODEL).strip()
-        self.stability = _num(cfg.get("stability"), 0.5)
+        self.stability = _num(cfg.get("stability"), 0.40)
         self.similarity = _num(cfg.get("similarity"), 0.75)
+        self.style = _num(cfg.get("style"), 0.20)
+        self.use_speaker_boost = bool(cfg.get("use_speaker_boost", True))
+        self.speed = max(0.7, min(1.2, _num(cfg.get("speed"), 0.90)))
+        self.emotion = str(cfg.get("emotion") or "normal").strip().lower()
         self.caps = dict(DEFAULT_CAPS)
         self.caps["audio_out"] = True
         self.base = API
@@ -122,13 +166,24 @@ class ElevenLabsTTS:
     def _headers(self) -> dict:
         return {"xi-api-key": self.key, "Content-Type": "application/json"}
 
-    def _payload(self, text: str) -> dict:
+    def _payload(self, text: str, emotion: str = "") -> dict:
+        # Only override with an emotion preset when explicitly requested;
+        # otherwise always honour the user's configured voice settings.
+        em = (emotion or "").strip().lower()
+        preset = EMOTION_PRESETS.get(em) if em else None
+        vs = {
+            "stability": preset["stability"] if preset else self.stability,
+            "similarity_boost": preset["similarity_boost"] if preset else self.similarity,
+            "style": preset["style"] if preset else self.style,
+            "use_speaker_boost": self.use_speaker_boost,
+            "speed": preset["speed"] if preset else self.speed,
+        }
         return {
             "text": text,
             "model_id": self.model,
-            # No `language_code`: the model detects it. See the module docstring.
-            "voice_settings": {"stability": self.stability,
-                               "similarity_boost": self.similarity},
+            # No `language_code`: eleven_multilingual_v2 detects Tamil, English,
+            # Tanglish & code-switching automatically without translating!
+            "voice_settings": vs,
         }
 
     async def _stream_once(self, cl, text: str, fmt: str) -> AsyncIterator[bytes]:
@@ -309,15 +364,19 @@ PROVIDER = {
     "needs": (
         Field("api_key", "API key", kind="secret",
               hint="elevenlabs.io -> Profile -> API key"),
-        Field("voice_id", "Voice", kind="choice", choices=(),
-              hint="Press LIST to read the voices on your account"),
+        Field("voice_id", "Voice", kind="choice", choices=(), default=DEFAULT_VOICE_ID,
+              hint="Default: Jessica (cgSgspJ2msm6clMCkdW9) — press LIST for more"),
         Field("model", "Model", kind="choice", choices=MODELS,
               default=DEFAULT_MODEL, required=False,
-              hint="flash is the quickest and still multilingual"),
-        Field("stability", "Stability", kind="number", default=0.5,
-              required=False, advanced=True, hint="0 to 1"),
+              hint="eleven_multilingual_v2 gives the best Tamil/English/Tanglish quality"),
+        Field("stability", "Stability", kind="number", default=0.40,
+              required=False, advanced=True, hint="0.40 soft & expressive"),
         Field("similarity", "Similarity", kind="number", default=0.75,
               required=False, advanced=True, hint="0 to 1"),
+        Field("style", "Style", kind="number", default=0.20,
+              required=False, advanced=True, hint="0.20 gentle warmth"),
+        Field("speed", "Speed", kind="number", default=0.90,
+              required=False, advanced=True, hint="0.90 calm pace"),
     ),
     "caps": {"audio_out": True},
     "factory": _make,

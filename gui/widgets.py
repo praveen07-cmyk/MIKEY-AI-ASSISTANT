@@ -118,7 +118,11 @@ class LogWidget(QTextEdit):
 
     _sig = pyqtSignal(str)
     # The short all-caps prefixes the app itself writes, shown as the label.
-    _TAGS = {"sys": "SYS", "err": "ERR", "file": "FILE", "quiz": "QUIZ"}
+    _TAGS = {
+        "sys": "SYS", "err": "ERR", "file": "FILE", "quiz": "QUIZ",
+        "supervisor": "SUPERVISOR", "privacy": "PRIVACY",
+        "security": "SECURITY", "task": "TASK",
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -153,7 +157,15 @@ class LogWidget(QTextEdit):
         self._sig.emit(text)
 
     def _enqueue(self, text: str):
-        self._queue.append(text)
+        # Prevent consecutive duplicate lines from cluttering the transcript
+        s = (text or "").strip()
+        if not s:
+            return
+        last = getattr(self, "_last_enqueued", "")
+        if s == last:
+            return
+        self._last_enqueued = s
+        self._queue.append(s)
         if not self._typing:
             self._next()
 
@@ -167,8 +179,10 @@ class LogWidget(QTextEdit):
             return "ai", head.strip().upper(), rest.strip()
         key = head.strip().lower()
         if sep and key in self._TAGS:
-            tag = key if key in ("err", "file") else "sys"
+            tag = key if key in ("err", "file", "supervisor", "privacy", "security", "task") else "sys"
             return tag, self._TAGS[key], rest.strip()
+        if sep and key.startswith("supervisor"):
+            return "supervisor", head.strip().upper(), rest.strip()
         # Anything else keeps the old rule: an error if it says so.
         return ("err" if "err" in tl else "sys"), "SYS", text.strip()
 
@@ -176,13 +190,16 @@ class LogWidget(QTextEdit):
     def _colours(tag: str) -> tuple[QColor, QColor]:
         """(label colour, words colour) for a tag."""
         return {
-            "you":  (qcol(C.WHITE), qcol(C.WHITE)),
-            "ai":   (qcol(C.PRI), qcol(C.TEXT)),
-            "err":  (qcol(C.RED), qcol(C.RED)),
-            "file": (qcol(C.GREEN), qcol(C.TEXT)),
-            # SYS lines are the bulk of the log, so they sit back. TEXT_MED
-            # follows the theme and drops the contrast to a level you read past.
-            "sys":  (qcol(C.TEXT_DIM), qcol(C.TEXT_MED)),
+            "you":        (qcol(C.WHITE), qcol(C.WHITE)),
+            "ai":         (qcol(C.PRI), qcol(C.TEXT)),
+            "supervisor": (QColor("#00e5ff"), qcol(C.TEXT)),
+            "task":       (QColor("#70e4ff"), qcol(C.TEXT_MED)),
+            "privacy":    (QColor("#f5b942"), QColor("#ffe2a8")),
+            "security":   (QColor("#ffb84d"), QColor("#ffe2a8")),
+            "err":        (qcol(C.RED), qcol(C.RED)),
+            "file":       (qcol(C.GREEN), qcol(C.TEXT)),
+            # SYS lines sit slightly back while staying crisply readable
+            "sys":        (qcol(C.TEXT_DIM), qcol(C.TEXT_MED)),
         }.get(tag, (qcol(C.TEXT_DIM), qcol(C.TEXT)))
 
     def _next(self):
@@ -296,7 +313,9 @@ class FileDropZone(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(46)
+        self.setFixedHeight(44)
+        self.setToolTip("Drag & drop a file or project folder here, or click to browse")
+        self.setAccessibleName("File or folder drop zone")
         self._current_file: str | None = None
         self._folder_files = 0
         self._hovering  = False
@@ -368,14 +387,14 @@ class FileDropZone(QWidget):
         chosen = menu.exec(QCursor.pos())
         if chosen is pick_dir:
             path = QFileDialog.getExistingDirectory(
-                self, "Select a project folder for JARVIS", str(Path.home()))
+                self, "Select a project folder for MIKEY", str(Path.home()))
             if path:
                 self._set_file(path)
             return
         if chosen is not pick_file:
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select a file for JARVIS", str(Path.home()),
+            self, "Select a file for MIKEY", str(Path.home()),
             "All Files (*.*);;"
             "Images (*.jpg *.jpeg *.png *.gif *.webp *.bmp *.svg);;"
             "Documents (*.pdf *.docx *.txt *.md *.pptx);;"
@@ -412,18 +431,18 @@ class _DropCanvas(QWidget):
         W, H = self.width(), self.height()
 
         if z._current_file:
-            edge, fill = qcol(C.GREEN), blend(C.GREEN, 0.07)
+            edge, fill = qcol(C.GREEN), with_alpha(C.GREEN, 0.12)
         elif z._drag_over:
-            edge, fill = qcol(C.PRI), blend(C.PRI, 0.14)
+            edge, fill = qcol(C.ACC), with_alpha(C.ACC, 0.22)
         elif z._hovering:
-            edge, fill = blend(C.PRI, 0.75), blend(C.PRI, 0.08)
+            edge, fill = with_alpha(C.PRI, 0.85), with_alpha(C.PRI, 0.18)
         else:
-            edge, fill = blend(C.PRI, 0.38), blend(C.PRI, 0.04)
+            edge, fill = with_alpha(C.PRI, 0.45), with_alpha(C.PANEL, 0.35)
         p.setBrush(QBrush(fill))
-        pen = QPen(edge, 1, Qt.PenStyle.SolidLine if z._current_file else Qt.PenStyle.DashLine)
+        pen = QPen(edge, 1.15, Qt.PenStyle.SolidLine if z._current_file else Qt.PenStyle.DashLine)
         pen.setDashOffset(z._dash_offset)
         p.setPen(pen)
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 7))
+        p.drawRoundedRect(QRectF(0.75, 0.75, W - 1.5, H - 1.5), 11, 11)
 
         if z._current_file:
             self._paint_file(p, W, H)
@@ -438,11 +457,11 @@ class _DropCanvas(QWidget):
         p.setPen(QPen(qcol(C.PRI) if hover else blend(C.PRI, 0.8), 1.6))
         p.drawLine(QLineF(14, cy, 26, cy))
         p.drawLine(QLineF(20, cy - 6, 20, cy + 6))
-        p.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.4))
+        p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=1.0))
         p.setPen(QPen(qcol(C.TEXT) if hover else qcol(C.TEXT_MED)))
-        p.drawText(QRectF(36, 0, W - 44, H), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText("DROP A FILE OR FOLDER  ·  OR CLICK",
-                                              Qt.TextElideMode.ElideRight, int(W - 44)))
+        p.drawText(QRectF(34, 0, W - 40, H), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText("DROP FILE / FOLDER · BROWSE",
+                                              Qt.TextElideMode.ElideRight, int(W - 40)))
 
     def _paint_drag_over(self, p, W, H):
         p.setFont(px_font(12, QFont.Weight.DemiBold, spacing=2))
@@ -597,9 +616,11 @@ class HoloPanel(QWidget):
 
     HEADER = 30
 
-    def __init__(self, title: str = "", code: str = "", parent=None, pad: int = 10):
+    def __init__(self, title: str = "", code: str = "", parent=None, pad: int = 10,
+                 opaque: bool = False):
         super().__init__(parent)
         self._title, self._code = str(title or ""), str(code or "")
+        self._opaque_panel = bool(opaque)
         self._header_widgets: list[QWidget] = []
         self.body = QVBoxLayout(self)
         top = self.HEADER + 5 if title else pad
@@ -646,35 +667,8 @@ class HoloPanel(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        cut = 11
-        shape = chamfer(QRectF(0.5, 0.5, W - 1, H - 1), cut)
-        g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0.0, with_alpha(blend(C.PRI, 0.22, C.PANEL), 0.90))
-        g.setColorAt(0.22, with_alpha(qcol(C.PANEL), 0.88))
-        g.setColorAt(1.0, with_alpha(blend(C.BG, 0.35, C.PANEL), 0.92))
-        p.setBrush(QBrush(g))
-        # Soft sky-blue glass outer glow + crisp sky-blue crystal border
-        p.setPen(QPen(with_alpha(C.PRI, 0.20), 3.0))
-        p.drawPolygon(shape)
-        p.setPen(QPen(with_alpha(C.PRI, 0.48), 1.0))
-        p.drawPolygon(shape)
-        # Subtle ice-crystal sheen at top-left facet corner
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(with_alpha(C.WHITE, 0.055)))
-        p.drawPolygon(QPolygonF([
-            QPointF(cut + 1, 1),
-            QPointF(min(W - 14.0, cut + 58.0), 1),
-            QPointF(1, min(H - 14.0, cut + 36.0)),
-            QPointF(1, cut + 1),
-        ]))
-        # Lit crystal edges: chamfer corners + neon sky-blue accents
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(with_alpha(C.WHITE, 0.92), 1.6))
-        p.drawLine(QLineF(0.5, cut + 0.5, cut + 0.5, 0.5))
-        p.drawLine(QLineF(W - 0.5, H - cut - 0.5, W - cut - 0.5, H - 0.5))
-        p.setPen(QPen(with_alpha(C.ACC, 0.88), 1.5))
-        p.drawLine(QLineF(cut + 0.5, 0.5, cut + 48, 0.5))
-        p.drawLine(QLineF(W - cut - 0.5, H - 0.5, W - cut - 36, H - 0.5))
+        from gui.liquid_glass import paint_liquid_glass
+        paint_liquid_glass(p, QRectF(0.75, 0.75, W - 1.5, H - 1.5), radius=16.0, opaque=self._opaque_panel)
         if self._title:
             _draw_crystal(
                 p, 15.0, 16.0, 4.2, 5.8,
@@ -726,13 +720,26 @@ class PanelText:
 
 class RingGauge(QWidget):
     """A 270° dial: graduations, a track, the value arc with a soft glow, the
-    figure in the middle and the label in the gauge's open mouth."""
+    figure in the middle and the label in the gauge's open mouth.
+    Supports configurable Normal / Warning / Critical color thresholds."""
 
-    def __init__(self, label: str, parent=None):
+    def __init__(self, label: str, parent=None, warn_at: float = 75.0, crit_at: float = 88.0):
         super().__init__(parent)
         self._label = label
+        self._warn_at = float(warn_at)
+        self._crit_at = float(crit_at)
         self._v, self._text = 0.0, "--"
         self.setMinimumSize(70, 74)
+        self.setAccessibleName(f"{label} usage gauge")
+
+    def level_name(self) -> str:
+        if self._text in ("N/A", "--"):
+            return "UNAVAILABLE"
+        if self._v >= self._crit_at:
+            return "CRITICAL"
+        if self._v >= self._warn_at:
+            return "WARNING"
+        return "NORMAL"
 
     def set_value(self, pct: float, text: str) -> None:
         v = max(0.0, min(100.0, float(pct)))
@@ -750,8 +757,16 @@ class RingGauge(QWidget):
         r = min(W - 4, H - 4) / 2
         cx, cy = W / 2, H / 2
         na = self._text in ("N/A", "--")
-        col = (blend(C.PRI, 0.5) if na else qcol(C.RED) if self._v > 97
-               else qcol(C.ACC) if self._v > 60 else blend(C.ACC, 0.6, C.PRI))
+        if na:
+            col = blend(C.PRI, 0.35)
+        elif self._v >= self._crit_at:
+            col = qcol(C.RED)
+        elif self._v >= self._warn_at:
+            col = QColor("#f5b942")
+        elif self._v > 55:
+            col = qcol(C.ACC)
+        else:
+            col = blend(C.ACC, 0.65, C.PRI)
         maj, mnr = [], []
         for i in range(37):
             a = math.radians(225 - i * 7.5)
@@ -1006,9 +1021,11 @@ class IconButton(QPushButton):
         if not self.isEnabled():
             col = qcol(C.TEXT_DIM)
         hot = self.underMouse() or self.isChecked() or self.isDown()
-        p.setBrush(QBrush(blend(col, 0.20 if self.isDown() else 0.15 if hot else 0.06)))
-        p.setPen(QPen(blend(col, 0.8 if hot else 0.42), 1))
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 6))
+        fill_col = QColor(col.red(), col.green(), col.blue(), 68 if self.isDown() else 52 if hot else 24)
+        edge_col = QColor(col.red(), col.green(), col.blue(), 220 if hot else 118)
+        p.setBrush(QBrush(fill_col))
+        p.setPen(QPen(edge_col, 1.15))
+        p.drawRoundedRect(QRectF(0.75, 0.75, W - 1.5, H - 1.5), 10, 10)
         if self._compact:
             paint_icon(p, self._kind, QRectF(W * 0.26, H * 0.26, W * 0.48, H * 0.48), col)
         else:
@@ -1134,19 +1151,16 @@ class HeaderBar(QWidget):
         p = QPainter(self)
         if not p.isActive():
             return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        from gui.liquid_glass import paint_liquid_glass
         W, H = self.width(), self.height()
-        g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0, blend(C.PRI, 0.10, C.BG))
-        g.setColorAt(1, qcol(C.BG))
-        p.fillRect(self.rect(), QBrush(g))
-        lg = QLinearGradient(0, 0, W, 0)
-        lg.setColorAt(0.0, with_alpha(C.PRI, 0.08))
-        lg.setColorAt(0.5, with_alpha(C.ACC, 0.95))
-        lg.setColorAt(1.0, with_alpha(C.PRI, 0.08))
-        p.setPen(QPen(QBrush(lg), 1.2))
-        p.drawLine(QLineF(0, H - 1.5, W, H - 1.5))
-        p.setPen(QPen(qcol(C.WHITE), 2))
-        p.drawLine(QLineF(W / 2 - 74, H - 1.5, W / 2 + 74, H - 1.5))
+        paint_liquid_glass(p, QRectF(0.75, 0.75, W - 1.5, H - 1.5), radius=18.0, opaque=False)
+        lg = QLinearGradient(20, 0, W - 20, 0)
+        lg.setColorAt(0.0, with_alpha(C.ACC, 0.0))
+        lg.setColorAt(0.5, with_alpha(C.ACC, 0.88))
+        lg.setColorAt(1.0, with_alpha(C.ACC, 0.0))
+        p.setPen(QPen(QBrush(lg), 1.4))
+        p.drawLine(QLineF(22, H - 1.2, W - 22, H - 1.2))
         p.end()
 
 

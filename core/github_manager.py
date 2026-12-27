@@ -46,7 +46,30 @@ _SECRET_RE = re.compile(
 )
 
 
+def _read_dotenv_token(name: str) -> str:
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return ""
+    try:
+        for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == name:
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
 def _get_github_token() -> str:
+    env_tok = str(os.environ.get("GITHUB_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    dotenv_tok = _read_dotenv_token("GITHUB_TOKEN")
+    if dotenv_tok:
+        return dotenv_tok
     try:
         from memory.config_manager import load_api_keys
         cfg = load_api_keys()
@@ -55,7 +78,7 @@ def _get_github_token() -> str:
             return tok
     except Exception:
         pass
-    return str(os.environ.get("GITHUB_TOKEN") or "").strip()
+    return ""
 
 
 def _run_git(workspace: Path, *args: str, timeout: float = 8.0) -> tuple[bool, str]:

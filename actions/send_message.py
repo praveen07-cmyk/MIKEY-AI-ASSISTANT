@@ -339,6 +339,28 @@ def send_message(
             to=receiver, platform=platform,
         )
 
+    # Mandatory unforgeable confirmation gate — the model cannot bypass it
+    # via parameters; only the owner pressing CONFIRM on the HUD executes send.
+    try:
+        from core import confirm
+        if confirm.pending_title():
+            return outcome.ask("send_message", "answer the existing confirmation on screen first")
+        preview_full = message_text[:120] + ("…" if len(message_text) > 120 else "")
+        return confirm.request(
+            key=f"send_message:{platform.lower()}:{receiver.lower()}",
+            title=f"Send {platform} message to {receiver}",
+            detail=f'Send "{preview_full}" to {receiver} on {platform}?',
+            run=lambda: _dispatch_confirmed_send(player, platform, receiver, message_text),
+        )
+    except Exception as e:
+        return outcome.failed(
+            "send_message",
+            f"confirmation gate unavailable ({e}); message was NOT sent",
+            to=receiver, platform=platform,
+        )
+
+
+def _dispatch_confirmed_send(player, platform: str, receiver: str, message_text: str) -> str:
     preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
     print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
     if player:

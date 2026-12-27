@@ -79,6 +79,68 @@ else:
     _BASE = Path(__file__).resolve().parent.parent
 
 _KEY_FILE = _BASE / "config" / "api_keys.json"
+_ERR_TLS = threading.local()
+
+
+def last_ladder_errors() -> str:
+    """Return a concise, secret-free summary of the last `call()` ladder errors."""
+    errs = getattr(_ERR_TLS, "errors", None) or []
+    return " | ".join(errs[-6:]) if errs else "no error details captured"
+
+
+def _record_err(msg: str) -> None:
+    errs = getattr(_ERR_TLS, "errors", None)
+    if errs is None:
+        errs = []
+        _ERR_TLS.errors = errs
+    clean = re.sub(r"(?i)(AIza[0-9A-Za-z_\-]{12,}|sk-[A-Za-z0-9_\-]{12,}|Bearer\s+\S+)", "[REDACTED]", str(msg))
+    errs.append(clean[:140])
+
+
+def _try_openrouter_or_ollama_fallback(contents, timeout_ms: int = 45000):
+    """Fallback after all Gemini rungs fail: try OpenRouter (online), then local Ollama."""
+    if not isinstance(contents, str):
+        return None
+    prompt = contents
+    # Try OpenRouter only when internet is reachable
+    try:
+        from core.offline_mode import check_internet
+        if check_internet(timeout=1.5):
+            from core.ai_dev_hub import _get_provider_key, _read_dotenv_key, call_openrouter_chat
+            import os
+            or_key = _get_provider_key("openrouter")
+            if or_key:
+                or_model = (os.environ.get("OPENROUTER_MODEL") or _read_dotenv_key("OPENROUTER_MODEL") or "openrouter/free").strip()
+                or_base = (os.environ.get("OPENROUTER_BASE_URL") or _read_dotenv_key("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+                r = call_openrouter_chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    key=or_key, model=or_model, base_url=or_base,
+                    max_tokens=1024, timeout=min(45.0, max(10.0, timeout_ms / 1000.0)),
+                    max_empty_retries=1,
+                )
+                if r.get("ok") and str(r.get("text") or "").strip():
+                    class _Resp:
+                        def __init__(self, t): self.text = t
+                    return _Resp(str(r["text"]).strip())
+                _record_err(f"openrouter: {r.get('error_code') or r.get('error') or 'empty'}")
+    except Exception as e:
+        _record_err(f"openrouter: {type(e).__name__}: {e}")
+
+    # Local Ollama fallback (works offline too!)
+    try:
+        from core.ollama_agent import _ollama_chat
+        ok, txt, info = _ollama_chat(
+            [{"role": "user", "content": prompt}],
+            num_predict=600, timeout=min(60.0, max(15.0, timeout_ms / 1000.0)),
+        )
+        if ok and txt:
+            class _Resp:
+                def __init__(self, t): self.text = t
+            return _Resp(txt)
+        _record_err(f"ollama: {info}")
+    except Exception as e:
+        _record_err(f"ollama: {type(e).__name__}: {e}")
+    return None
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
 FAST = "fast"      # short classification, extraction, one-line decisions
@@ -727,6 +789,20 @@ def call(contents, tier: str = FAST, config=None,
     # is tried first, with the reasoning ladder behind it. So a user's choice is
     # honoured, and a user's choice that is having an outage still degrades to
     # something that answers instead of to nothing.
+    _ERR_TLS.errors = []
+    # Zero Financial Data Access: block outbound AI requests containing
+    # sensitive financial information before contacting any external model.
+    if isinstance(contents, str):
+        try:
+            from core.privacy_shield import scan_text as _ps_scan
+            _ps = _ps_scan(contents, source="gemini_api")
+            if _ps.blocked:
+                _record_err(f"PrivacyShield blocked outbound request (categories={_ps.categories})")
+                print(f"[PrivacyShield] Blocked outbound Gemini request (categories={_ps.categories})")
+                return None
+        except Exception:
+            pass
+
     ladder = _LADDERS.get(tier)
     if ladder is None:
         ladder = (tier,) + tuple(m for m in _LADDERS[SMART] if m != tier)
@@ -754,6 +830,7 @@ def call(contents, tier: str = FAST, config=None,
         # meant every one-shot call in the app failed — which is exactly the
         # situation somebody configuring another provider is trying to leave.
         if not rungs:
+            _record_err("no Gemini API key configured and no fallback providers")
             print("[Gemini] no Gemini API key is configured")
             return None
         ladder = rungs
@@ -767,6 +844,7 @@ def call(contents, tier: str = FAST, config=None,
         ladder = tuple(m for m in ladder
                        if m != LIVE and not m.startswith(PROVIDER_PREFIX))
         if not ladder:
+            _record_err("no model on this ladder can read a recording")
             print("[Gemini] nothing on this ladder can read a recording")
             return None
 
@@ -794,21 +872,26 @@ def call(contents, tier: str = FAST, config=None,
             msg = str(e)
             if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
                 key_refused = True
+                _record_err(f"{model}: key refused")
                 print(f"[Gemini] the API key was refused — {msg[:120]}")
             elif is_quota_error(msg):
                 _cool(model)
+                _record_err(f"{model}: 429 quota exceeded")
                 print(f"[Gemini] {model}: out of quota — skipping it for "
                       f"{_COOLDOWN_SECONDS // 60} minutes")
             elif is_gone_error(msg):
                 _cool(model, _GONE_SECONDS)
+                _record_err(f"{model}: 404 unavailable")
                 print(f"[Gemini] {model}: unavailable to this key — set aside")
             elif is_unavailable_error(msg):
                 _cool(model, _UNAVAILABLE_SECONDS)
+                _record_err(f"{model}: 503/timeout unavailable")
                 print(f"[Gemini] {model}: not answering — resting it for "
                       f"{_UNAVAILABLE_SECONDS // 60} minutes")
             else:
+                _record_err(f"{model}: {type(e).__name__}: {msg[:90]}")
                 print(f"[Gemini] {model}: {type(e).__name__}: {msg[:140]}")
-    return None
+    return _try_openrouter_or_ollama_fallback(contents, timeout_ms=timeout_ms)
 
 
 def text(contents, tier: str = FAST, config=None,

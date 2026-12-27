@@ -106,43 +106,55 @@ def chamfer(r: QRectF, cut: float, corners=("tl", "br")) -> QPolygonF:
 
 
 def btn_css(kind: str = "dim", align: str = "left") -> str:
-    """Stylesheet for a drawer/panel button.
+    """Unified Liquid Glass stylesheet for drawer/sidebar/panel buttons.
 
-    kind: "primary" (the main action), "dim" (ordinary), "on" / "off" (a switch),
-    "choice" (one of two equal options — neither reads as disabled)."""
-    pad = "padding: 0 10px;" if align == "left" else "padding: 0 6px;"
-    base = f"text-align: {align}; {pad} border-radius: 0px;"
+    Uses live `gui.theme.C` palette tokens only so `retheme_all_widgets` updates
+    every button immediately without restarting.
+    kind: "primary" (accent action), "dim" (standard glass item),
+          "on" / "off" (toggle switch), "choice" (neutral selectable option).
+    """
+    pad = "padding: 0 12px;" if align == "left" else "padding: 0 8px;"
+    base = f"text-align: {align}; {pad} border-radius: 10px; font-weight: 600;"
     if kind == "primary":
         return f"""
-            QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-left: 3px solid {C.ACC}; {base} }}
-            QPushButton:hover {{ background: {C.PANEL2}; border-color: {C.ACC}; color: {C.WHITE}; }}
-            QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+            QPushButton {{ background: {C.PRI_GHO}; color: {C.WHITE};
+                border: 1px solid {C.PRI_DIM}; {base} }}
+            QPushButton:hover {{ background: {C.PANEL2}; border: 1px solid {C.ACC}; color: {C.WHITE}; }}
+            QPushButton:pressed {{ background: {C.DARK}; border: 1px solid {C.ACC}; }}
+            QPushButton:disabled {{ color: {C.TEXT_DIM}; background: {C.DARK}; border: 1px solid {C.BORDER}; }}"""
     if kind == "on":
         return f"""
-            QPushButton {{ background: {C.PANEL2}; color: {C.ACC};
-                border: 1px solid {C.PRI_DIM}; border-left: 3px solid {C.ACC}; {base} }}
-            QPushButton:hover {{ border-color: {C.ACC}; color: {C.WHITE}; }}
+            QPushButton {{ background: {C.PRI_GHO}; color: {C.ACC};
+                border: 1px solid {C.ACC}; border-left: 3px solid {C.ACC}; {base} }}
+            QPushButton:hover {{ background: {C.PANEL2}; border-color: {C.ACC2}; color: {C.WHITE}; }}
+            QPushButton:pressed {{ background: {C.DARK}; }}
             QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
     if kind == "choice":
         return f"""
-            QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER_A}; border-left: 3px solid {C.PRI_DIM}; {base} }}
-            QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}"""
-    # "dim" and "off"
+            QPushButton {{ background: {C.PANEL2}; color: {C.TEXT};
+                border: 1px solid {C.BORDER_A}; {base} }}
+            QPushButton:hover {{ background: {C.PRI_GHO}; color: {C.WHITE}; border: 1px solid {C.ACC}; }}
+            QPushButton:pressed {{ background: {C.DARK}; border: 1px solid {C.PRI_DIM}; }}
+            QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+    # "dim" and "off" — unified dark translucent glass button
     return f"""
-        QPushButton {{ background: {C.PANEL}; color: {C.TEXT_MED if kind == 'dim' else C.TEXT_DIM};
-            border: 1px solid {C.BORDER}; border-left: 3px solid {C.BORDER_A}; {base} }}
-        QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B};
-            border-left: 3px solid {C.PRI_DIM}; }}
-        QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+        QPushButton {{ background: {C.PANEL}; color: {C.TEXT if kind == 'dim' else C.TEXT_DIM};
+            border: 1px solid {C.BORDER_A}; {base} }}
+        QPushButton:hover {{ background: {C.PANEL2}; color: {C.WHITE}; border: 1px solid {C.ACC}; }}
+        QPushButton:pressed {{ background: {C.DARK}; border: 1px solid {C.PRI_DIM}; }}
+        QPushButton:disabled {{ color: {C.TEXT_DIM}; background: {C.DARK}; border: 1px solid {C.BORDER}; }}"""
 
 
 def scroll_css() -> str:
+    """Unified slim rounded Liquid Glass scrollbar driven by live `gui.theme.C`."""
     return f"""
-        QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 2px 0; }}
-        QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 20px; }}
-        QScrollBar::handle:vertical:hover {{ background: {C.PRI_DIM}; }}
+        QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 4px 1px; }}
+        QScrollBar::handle:vertical {{ background: {C.PRI_DIM}; border-radius: 3px; min-height: 28px; }}
+        QScrollBar::handle:vertical:hover {{ background: {C.ACC}; }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-        QScrollBar:horizontal {{ height: 0; }}"""
+        QScrollBar:horizontal {{ background: transparent; height: 6px; border: none; margin: 1px 4px; }}
+        QScrollBar::handle:horizontal {{ background: {C.PRI_DIM}; border-radius: 3px; min-width: 28px; }}
+        QScrollBar::handle:horizontal:hover {{ background: {C.ACC}; }}
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; border: none; }}
+        QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}"""

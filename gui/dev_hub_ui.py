@@ -21,15 +21,19 @@ from PyQt6.QtWidgets import (
 )
 
 from core.ai_dev_hub import AIDevHub, TASK_MODES
+from gui.liquid_glass import glass_dialog_qss
 from gui.style import btn_css, hud_font, mono_font, px_font
 from gui.theme import C
 
 
 def _status_color(status: str) -> str:
-    if status in ("connected", "configured", "available"):
+    s = (status or "").strip().lower()
+    if s in ("live_connected", "connected", "configured", "available"):
         return C.GREEN
-    if status in ("handoff_only",):
+    if s in ("handoff_only",):
         return C.PRI
+    if s in ("error",):
+        return "#ef4444"
     return C.TEXT_DIM
 
 
@@ -40,6 +44,10 @@ class AIDevHubDialog(QDialog):
     _status_ready = pyqtSignal(list)
     _task_done = pyqtSignal(bool, str, str, str)  # (ok, header, body, error)
     _scan_done = pyqtSignal(dict)
+    _ag_test_done = pyqtSignal(dict)
+    _mcp_updated = pyqtSignal(list, str)
+    _mode_ready = pyqtSignal(dict)
+    _offline_snap_ready = pyqtSignal(dict)
 
     def __init__(self, hub: AIDevHub, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -50,16 +58,7 @@ class AIDevHubDialog(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
         self.setObjectName("AIDevHubDialog")
-        self.setStyleSheet(
-            f"#AIDevHubDialog {{ background: {C.PANEL}; border: 2px solid {C.BORDER_B}; border-radius: 10px; }}"
-            f"QTabWidget::pane {{ border: 1px solid {C.BORDER_A}; background: {C.DARK}; border-radius: 6px; }}"
-            f"QTabBar::tab {{ background: {C.PANEL2}; color: {C.TEXT_DIM}; padding: 7px 14px; "
-            f"border: 1px solid {C.BORDER}; border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; }}"
-            f"QTabBar::tab:selected {{ background: {C.DARK}; color: {C.PRI}; border-color: {C.BORDER_B}; }}"
-            f"QScrollBar:vertical {{ background: {C.DARK}; width: 8px; border-radius: 4px; }}"
-            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 24px; border-radius: 4px; }}"
-            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
-        )
+        self.setStyleSheet(glass_dialog_qss())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -71,6 +70,23 @@ class AIDevHubDialog(QDialog):
         title.setFont(hud_font(12, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         hdr.addWidget(title, stretch=1)
+
+        self._active_mode_lbl = QLabel("● CHECKING…")
+        self._active_mode_lbl.setFont(mono_font(8))
+        self._active_mode_lbl.setToolTip("Checking Offline (Ollama) / Online (Cloud) AI mode...")
+        self._active_mode_lbl.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: {C.PRI_GHO}; border: 1px solid {C.BORDER_A}; "
+            f"border-radius: 10px; padding: 3px 9px;"
+        )
+        hdr.addWidget(self._active_mode_lbl)
+
+        self._start_ollama_btn = QPushButton("▶ START OLLAMA")
+        self._start_ollama_btn.setFixedHeight(26)
+        self._start_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._start_ollama_btn.setStyleSheet(btn_css("dim"))
+        self._start_ollama_btn.clicked.connect(self._on_start_ollama_clicked)
+        self._start_ollama_btn.hide()
+        hdr.addWidget(self._start_ollama_btn)
 
         ws_btn = QPushButton("📁  WORKSPACE")
         ws_btn.setFixedHeight(28)
@@ -97,12 +113,19 @@ class AIDevHubDialog(QDialog):
         tabs.addTab(self._build_modes_tab(), "Task Modes")
         tabs.addTab(self._build_intel_tab(), "Project Intel")
         tabs.addTab(self._build_antigravity_tab(), "Antigravity Bridge")
+        tabs.addTab(self._build_mcp_tab(), "MCP Servers")
+        tabs.addTab(self._build_offline_ai_tab(), "Offline AI")
         root.addWidget(tabs, stretch=1)
 
         self._status_ready.connect(self._render_tools)
         self._task_done.connect(self._on_task_done)
         self._scan_done.connect(self._render_scan)
+        self._ag_test_done.connect(self._on_ag_test_done)
+        self._mcp_updated.connect(self._render_mcp)
+        self._mode_ready.connect(self._apply_mode_badge)
+        self._offline_snap_ready.connect(self._render_offline_snap)
         self._refresh_tools()
+        self._refresh_mode_badge()
 
     # ── Tab 1: Tools & Live Status ───────────────────────────────────────────
 
@@ -136,11 +159,63 @@ class AIDevHubDialog(QDialog):
         lay.addWidget(scroll, stretch=1)
         return w
 
+    def _refresh_mode_badge(self) -> None:
+        threading.Thread(
+            target=lambda: self._mode_ready.emit(self.hub.get_active_mode()),
+            daemon=True, name="devhub-mode-badge",
+        ).start()
+
+    def _on_start_ollama_clicked(self) -> None:
+        self._start_ollama_btn.setEnabled(False)
+        self._active_mode_lbl.setText("● STARTING OLLAMA…")
+
+        def _work():
+            from core.offline_mode import start_ollama_server
+            start_ollama_server(timeout=15.0)
+            self._mode_ready.emit(self.hub.get_active_mode())
+
+        threading.Thread(target=_work, daemon=True, name="devhub-start-ollama").start()
+
+    def _apply_mode_badge(self, dec: dict) -> None:
+        mode = str(dec.get("mode") or "online").lower()
+        prov = str(dec.get("provider") or "openrouter").lower()
+        reason = str(dec.get("reason") or "")
+        unavail = dec.get("unavailable_services") or []
+        status_label = str(dec.get("status_label") or "")
+        ol_running = bool(dec.get("ollama_running", False))
+        if not status_label:
+            if mode == "offline" and prov == "ollama":
+                status_label = "Ollama — Offline Ready"
+            elif ol_running:
+                status_label = "Ollama — Running"
+            elif mode == "offline":
+                status_label = "Offline — Local AI Unavailable"
+            else:
+                status_label = "Cloud — Connected"
+        if "Offline Ready" in status_label or "Running" in status_label:
+            color, border = C.GREEN, C.GREEN
+        elif "Unavailable" in status_label:
+            color, border = "#facc15", "#facc15"
+        else:
+            color, border = C.PRI, C.BORDER_B
+        tip = reason or status_label
+        if unavail:
+            tip += "\nUnavailable:\n• " + "\n• ".join(str(u) for u in unavail)
+        self._active_mode_lbl.setText(f"● {status_label}")
+        self._active_mode_lbl.setToolTip(tip)
+        self._active_mode_lbl.setStyleSheet(
+            f"color: {color}; background: {C.PRI_GHO}; border: 1px solid {border}; "
+            f"border-radius: 10px; padding: 3px 9px;"
+        )
+        self._start_ollama_btn.setEnabled(True)
+        self._start_ollama_btn.setVisible(not ol_running)
+
     def _refresh_tools(self) -> None:
         threading.Thread(
             target=lambda: self._status_ready.emit(self.hub.get_integrations_status()),
             daemon=True, name="devhub-status",
         ).start()
+        self._refresh_mode_badge()
 
     def _render_tools(self, items: list[dict]) -> None:
         while self._tools_lay.count():
@@ -408,12 +483,21 @@ class AIDevHubDialog(QDialog):
         )
         lay.addWidget(self._ag_desc)
 
-        send_btn = QPushButton("📤  QUEUE TASK FOR ANTIGRAVITY")
+        btn_row = QHBoxLayout()
+        self._ag_test_btn = QPushButton("🔌  TEST CONNECTION")
+        self._ag_test_btn.setFixedHeight(32)
+        self._ag_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ag_test_btn.setStyleSheet(btn_css("dim"))
+        self._ag_test_btn.clicked.connect(self._test_ag_connection)
+        btn_row.addWidget(self._ag_test_btn)
+
+        send_btn = QPushButton("📤  SEND LIVE / QUEUE TASK")
         send_btn.setFixedHeight(32)
         send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         send_btn.setStyleSheet(btn_css("primary"))
         send_btn.clicked.connect(self._submit_ag_task)
-        lay.addWidget(send_btn)
+        btn_row.addWidget(send_btn, stretch=1)
+        lay.addLayout(btn_row)
 
         self._ag_log = QTextEdit()
         self._ag_log.setReadOnly(True)
@@ -427,9 +511,11 @@ class AIDevHubDialog(QDialog):
 
     def _refresh_ag(self) -> None:
         st = self.hub.antigravity.status()
+        cstate = st.get("connection_state", "HANDOFF_ONLY")
+        cli_disp = st.get("cli_path") or "not found"
         self._ag_status.setText(
-            f"Mode: {st['mode']}  |  CLI: {'found' if st['cli_available'] else 'not in PATH'}  |  "
-            f"Pending Tasks: {st['pending_tasks']}  |  Results: {st['result_reports']}\n{st['note']}"
+            f"State: {cstate}  |  CLI: {cli_disp}  |  Last Success: {st.get('last_success', 'Never')}  |  "
+            f"Pending: {st['pending_tasks']}  |  Results: {st['result_reports']}\n{st['note']}"
         )
         tasks = self.hub.antigravity.list_tasks()
         if not tasks:
@@ -437,6 +523,25 @@ class AIDevHubDialog(QDialog):
         else:
             lines = [f"- [{t['status']}] {t['id']} — {t['title']} ({t['mode']})" for t in tasks]
             self._ag_log.setPlainText("\n".join(lines))
+
+    def _test_ag_connection(self) -> None:
+        self._ag_test_btn.setEnabled(False)
+        self._ag_log.append("\nTesting live Antigravity CLI connection...")
+
+        def _work():
+            res = self.hub.antigravity.test_connection()
+            self._ag_test_done.emit(res)
+
+        threading.Thread(target=_work, daemon=True, name="ag-test").start()
+
+    def _on_ag_test_done(self, res: dict) -> None:
+        self._ag_test_btn.setEnabled(True)
+        self._refresh_ag()
+        if res.get("ok"):
+            self._ag_log.append(f"LIVE_CONNECTED ({res.get('duration_seconds', 0):.1f}s): {str(res.get('response', '')).strip()}")
+        else:
+            self._ag_log.append(f"{res.get('connection_state', 'ERROR')}: {res.get('error', '')}")
+        self._refresh_tools()
 
     def _submit_ag_task(self) -> None:
         title = self._ag_title.text().strip() or "MIKEY Task"
@@ -451,6 +556,188 @@ class AIDevHubDialog(QDialog):
             self._ag_log.append(f"\nQueued: {res['markdown_file']}")
         else:
             self._ag_log.setPlainText(f"Denied / error: {res.get('error')}")
+
+    # ── Tab 5: MCP Servers ───────────────────────────────────────────────────
+
+    def _build_mcp_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        lbl = QLabel("Configured MCP Servers (stdio JSON-RPC 2.0 — lazy, low-RAM)")
+        lbl.setFont(mono_font(9))
+        lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        hdr.addWidget(lbl, stretch=1)
+        ref = QPushButton("↻  REFRESH")
+        ref.setFixedHeight(28)
+        ref.setStyleSheet(btn_css("dim"))
+        ref.clicked.connect(self._refresh_mcp)
+        hdr.addWidget(ref)
+        lay.addLayout(hdr)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("background: transparent; border: none;")
+        self._mcp_container = QWidget()
+        self._mcp_lay = QVBoxLayout(self._mcp_container)
+        self._mcp_lay.setSpacing(6)
+        self._mcp_lay.addStretch()
+        scroll.setWidget(self._mcp_container)
+        lay.addWidget(scroll, stretch=1)
+
+        self._mcp_log = QTextEdit()
+        self._mcp_log.setReadOnly(True)
+        self._mcp_log.setFixedHeight(90)
+        self._mcp_log.setFont(mono_font(8))
+        self._mcp_log.setStyleSheet(
+            f"background: {C.DARK}; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 6px; padding: 6px;"
+        )
+        lay.addWidget(self._mcp_log)
+        self._refresh_mcp()
+        return w
+
+    def _refresh_mcp(self) -> None:
+        mgr = getattr(self.hub, "mcp", None)
+        servers = mgr.list_servers() if mgr is not None else []
+        self._render_mcp(servers, "")
+
+    def _mcp_action(self, action: str, name: str) -> None:
+        mgr = getattr(self.hub, "mcp", None)
+        if mgr is None:
+            return
+        self._mcp_log.setPlainText(f"MCP '{name}': running {action}...")
+
+        def _work():
+            if action == "test":
+                r = mgr.test_connection(name)
+            elif action == "reconnect":
+                r = mgr.reconnect_server(name)
+            else:
+                r = mgr.stop_server(name)
+            msg = f"{name} ({action}): {'OK' if r.get('ok') else 'FAILED — ' + str(r.get('error', ''))}"
+            self._mcp_updated.emit(mgr.list_servers(), msg)
+
+        threading.Thread(target=_work, daemon=True, name=f"mcp-{action}-{name}").start()
+
+    def _render_mcp(self, servers: list[dict], note: str) -> None:
+        if note:
+            self._mcp_log.setPlainText(note)
+        while self._mcp_lay.count():
+            child = self._mcp_lay.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        if not servers:
+            empty = QLabel("No MCP servers configured in config/mcp_servers.json.")
+            empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            self._mcp_lay.addWidget(empty)
+        for s in servers:
+            card = QWidget()
+            card.setStyleSheet(f"background: {C.PANEL2}; border: 1px solid {C.BORDER}; border-radius: 6px;")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(4)
+
+            top = QHBoxLayout()
+            nm = QLabel(s.get("name", ""))
+            nm.setFont(px_font(10, QFont.Weight.Bold, spacing=0.8))
+            nm.setStyleSheet(f"color: {C.TEXT}; background: transparent; border: none;")
+            top.addWidget(nm)
+            st_lbl = QLabel(s.get("status", "CONFIGURED"))
+            st_lbl.setFont(mono_font(8))
+            st_lbl.setStyleSheet(f"color: {_status_color(s.get('status', ''))}; background: transparent; border: none;")
+            top.addWidget(st_lbl)
+            top.addStretch()
+
+            srv_name = s.get("name", "")
+            for label, act, style in (
+                ("TEST CONNECTION", "test", "primary"),
+                ("RECONNECT", "reconnect", "dim"),
+                ("STOP", "stop", "dim"),
+            ):
+                b = QPushButton(label)
+                b.setFixedHeight(24)
+                b.setStyleSheet(btn_css(style))
+                b.clicked.connect(lambda _c=False, a=act, n=srv_name: self._mcp_action(a, n))
+                top.addWidget(b)
+            cl.addLayout(top)
+
+            meta = QLabel(
+                f"Last Success: {s.get('last_success', 'Never')}  |  Tools: {s.get('tool_count', 0)}"
+                + (f"\nError: {s.get('error_detail')}" if s.get("error_detail") else "")
+            )
+            meta.setFont(mono_font(8))
+            meta.setWordWrap(True)
+            meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
+            cl.addWidget(meta)
+            self._mcp_lay.addWidget(card)
+        self._mcp_lay.addStretch()
+
+    # ── Tab 6: Offline AI (Model, RAM, Speed, Voice, Capabilities) ──────────
+
+    def _build_offline_ai_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        bar = QHBoxLayout()
+        lbl = QLabel("Local Model:")
+        lbl.setFont(mono_font(9))
+        lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        bar.addWidget(lbl)
+        self._off_model_cmb = QComboBox()
+        self._off_model_cmb.setStyleSheet(
+            f"QComboBox {{ background: {C.PANEL2}; color: {C.TEXT}; border: 1px solid {C.BORDER_A}; padding: 4px 8px; }}"
+        )
+        bar.addWidget(self._off_model_cmb, stretch=1)
+        ref = QPushButton("↻  REFRESH STATUS")
+        ref.setFixedHeight(28)
+        ref.setStyleSheet(btn_css("primary"))
+        ref.clicked.connect(self._refresh_offline_snap)
+        bar.addWidget(ref)
+        lay.addLayout(bar)
+
+        self._off_info = QTextEdit()
+        self._off_info.setReadOnly(True)
+        self._off_info.setFont(mono_font(9))
+        self._off_info.setStyleSheet(
+            f"background: {C.PANEL2}; color: {C.TEXT}; border: 1px solid {C.BORDER}; border-radius: 6px; padding: 8px;"
+        )
+        lay.addWidget(self._off_info, stretch=1)
+        self._off_info.setPlainText("Click REFRESH STATUS to load local Ollama, RAM, speed, and voice details.")
+        return w
+
+    def _refresh_offline_snap(self) -> None:
+        self._off_info.setPlainText("Reading local Ollama, RAM, and voice status...")
+
+        def _work():
+            from core.ollama_agent import get_offline_status_snapshot
+            self._offline_snap_ready.emit(get_offline_status_snapshot())
+
+        threading.Thread(target=_work, daemon=True, name="devhub-off-snap").start()
+
+    def _render_offline_snap(self, snap: dict) -> None:
+        self._off_model_cmb.clear()
+        for m in snap.get("models") or []:
+            self._off_model_cmb.addItem(m, m)
+        lm = snap.get("last_metrics") or {}
+        v = snap.get("voice") or {}
+        lines = [
+            f"Ollama Status    : {'RUNNING' if snap.get('ollama_running') else 'STOPPED'}",
+            f"Installed Models : {', '.join(snap.get('models') or []) or 'none'}",
+            f"System RAM       : {snap.get('ram_used_gb')} / {snap.get('ram_total_gb')} GB ({snap.get('ram_percent')}%)",
+            f"Ollama RAM       : {snap.get('ollama_ram_mb')} MB",
+            f"Last Inference   : {lm.get('tok_per_sec', 0)} tok/s ({lm.get('elapsed_ms', 0)} ms, {lm.get('tokens', 0)} tok)",
+            f"Offline STT      : {v.get('offline_stt')}",
+            f"Offline TTS      : {v.get('offline_tts')}",
+            "",
+            "Model Capabilities:",
+        ]
+        for c in snap.get("model_caps") or []:
+            lines.append(f"  - {c['model']}: coding={c['coding']} | reasoning={c['reasoning']} | tools={c['tool_calling']}")
+        self._off_info.setPlainText("\n".join(lines))
 
     def _pick_workspace(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Project Workspace", str(self.hub.workspace))

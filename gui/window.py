@@ -118,6 +118,7 @@ class MainWindow(QMainWindow):
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _emotion_sig    = pyqtSignal(str)
+    _ai_mode_sig    = pyqtSignal(dict)
     _gesture_sig    = pyqtSignal(str)
     _unmute_sig     = pyqtSignal()
     _sec_lock_sig   = pyqtSignal(str)
@@ -139,7 +140,7 @@ class MainWindow(QMainWindow):
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
 
-        self.setWindowTitle(f"{_display} — {APP_VERSION}")
+        self.setWindowTitle(f"{_display} AI Assistant")
         _win_ico = CONFIG_DIR / "mikey.ico"
         if not _win_ico.exists():
             _win_ico = CONFIG_DIR / "jarvis.ico"
@@ -178,18 +179,18 @@ class MainWindow(QMainWindow):
         self._sec_settings_overlay = None
         self._sec_warn_banner  = None
 
-        central = QWidget()
-        central.setStyleSheet(f"background: {C.BG};")
+        from gui.liquid_glass import LiquidGlassBackdrop
+        central = LiquidGlassBackdrop()
         self.setCentralWidget(central)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        root.setContentsMargins(12, 10, 12, 4)
+        root.setSpacing(10)
         root.addWidget(self._build_header())
 
         body = QHBoxLayout()
-        body.setContentsMargins(10, 10, 10, 10)
-        body.setSpacing(10)
+        body.setContentsMargins(0, 0, 0, 2)
+        body.setSpacing(12)
 
         self._left_panel = self._build_left_panel()
         body.addWidget(self._left_panel, stretch=0)
@@ -1197,11 +1198,32 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         try:
+            self._close_setup()
+            self._close_controls()
+        except Exception:
+            pass
+        try:
             self.hud.shutdown_web3d()
             QApplication.processEvents()
         except Exception:
             pass
         super().closeEvent(event)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
+            self._position_quick_drawer()
+        if hasattr(self, '_ctrl_drawer') and self._ctrl_drawer.isVisible():
+            self._position_ctrl_drawer()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        from PyQt6.QtCore import QEvent
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
+                self._close_setup()
+            if hasattr(self, '_ctrl_drawer') and self._ctrl_drawer.isVisible():
+                self._close_controls()
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -1234,6 +1256,8 @@ class MainWindow(QMainWindow):
                 (cw.height() - oh) // 2,
                 ow, oh,
             )
+        if getattr(self, "_providers_overlay", None) and self._providers_overlay.isVisible():
+            self._center_security_dialog(self._providers_overlay, 800, 680)
         if getattr(self, "_sec_settings_overlay", None) and self._sec_settings_overlay.isVisible():
             self._center_security_dialog(self._sec_settings_overlay, 540, 640)
         if getattr(self, "_sec_lock_overlay", None) and self._sec_lock_overlay.isVisible():
@@ -1266,19 +1290,25 @@ class MainWindow(QMainWindow):
 
         cpu, mem = snap["cpu"], snap["mem"]
         self._g_cpu.set_value(cpu, f"{cpu:.0f}%")
+        self._g_cpu.setToolTip(f"CPU Usage: {cpu:.0f}% ({self._g_cpu.level_name()})\nWarn ≥ 75% · Critical ≥ 88%")
         self._g_mem.set_value(mem, f"{mem:.0f}%")
+        self._g_mem.setToolTip(f"RAM Usage: {mem:.0f}% ({self._g_mem.level_name()})\nWarn ≥ 75% · Critical ≥ 88%")
 
         gpu = snap["gpu"]
         if gpu >= 0:
             self._g_gpu.set_value(gpu, f"{gpu:.0f}%")
+            self._g_gpu.setToolTip(f"GPU Usage: {gpu:.0f}% ({self._g_gpu.level_name()})")
         else:
             self._g_gpu.set_value(0, "N/A")
+            self._g_gpu.setToolTip("GPU telemetry unavailable on this adapter/driver.")
 
         tmp = snap["tmp"]
         if tmp >= 0:
             self._g_tmp.set_value(min(100.0, tmp), f"{tmp:.0f}°")
+            self._g_tmp.setToolTip(f"CPU Temperature: {tmp:.0f}°C ({self._g_tmp.level_name()})")
         else:
             self._g_tmp.set_value(0, "N/A")
+            self._g_tmp.setToolTip("Hardware temperature sensor unavailable without admin driver.")
 
         # NET in MB/s: the graph scales itself, the panel header carries the figure
         net = snap["net"]
@@ -1317,7 +1347,7 @@ class MainWindow(QMainWindow):
         self._title_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
         self._title_lbl.setToolTip(self._subtitle(display))
         name_col.addWidget(self._title_lbl)
-        self._sub_lbl = QLabel(f"{APP_VERSION}  ·  PERSONAL AI SYSTEM")
+        self._sub_lbl = QLabel("AI ASSISTANT  ·  PERSONAL AI SYSTEM")
         self._sub_lbl.setFont(px_font(9, QFont.Weight.DemiBold, spacing=2.2))
         self._sub_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
         name_col.addWidget(self._sub_lbl)
@@ -1346,31 +1376,128 @@ class MainWindow(QMainWindow):
 
         self._state_chip = StateChip()
         lay.addWidget(self._state_chip)
+        lay.addSpacing(8)
+        self._ai_mode_badge = QLabel("● CHECKING…")
+        self._ai_mode_badge.setFont(px_font(8, QFont.Weight.DemiBold, mono=True, spacing=0.6))
+        self._ai_mode_badge.setToolTip("Checking Offline (Ollama) / Online (OpenRouter) AI mode...")
+        self._ai_mode_badge.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: {C.PRI_GHO}; border: 1px solid {C.BORDER_A}; "
+            f"border-radius: 10px; padding: 3px 9px;"
+        )
+        lay.addWidget(self._ai_mode_badge)
+        self._ai_mode_sig.connect(self._apply_hud_ai_mode_badge)
+        self._ai_mode_timer = QTimer(self)
+        self._ai_mode_timer.setInterval(60000)
+        self._ai_mode_timer.timeout.connect(self._refresh_hud_ai_mode_badge)
+        self._ai_mode_timer.start()
+        QTimer.singleShot(400, self._refresh_hud_ai_mode_badge)
         lay.addStretch()
 
-        clock_col = QVBoxLayout()
+        self._clock_card = QFrame()
+        self._clock_card.setObjectName("LiquidClockCard")
+        self._clock_card.setFixedHeight(42)
+        self._clock_card.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        clock_col = QVBoxLayout(self._clock_card)
+        clock_col.setContentsMargins(12, 2, 12, 2)
         clock_col.setSpacing(0)
-        self._clock_lbl = QLabel("00:00:00")
-        self._clock_lbl.setFont(px_font(22, QFont.Weight.Light, mono=True, spacing=1))
-        self._clock_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
-        self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
-        clock_col.addWidget(self._clock_lbl)
+
+        time_row = QHBoxLayout()
+        time_row.setContentsMargins(0, 0, 0, 0)
+        time_row.setSpacing(5)
+        self._clock_lbl = QLabel("12:00:00")
+        self._clock_lbl.setFont(px_font(17, QFont.Weight.DemiBold, mono=True, spacing=0.8))
+        self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        time_row.addWidget(self._clock_lbl)
+
+        self._ampm_lbl = QLabel("AM")
+        self._ampm_lbl.setFont(px_font(8, QFont.Weight.Bold, mono=True, spacing=0.8))
+        self._ampm_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        time_row.addWidget(self._ampm_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+        clock_col.addLayout(time_row)
+
         self._date_lbl = QLabel("")
-        self._date_lbl.setFont(px_font(9, QFont.Weight.DemiBold, spacing=1.6))
-        self._date_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
-        self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._date_lbl.setFont(px_font(8, QFont.Weight.DemiBold, spacing=1.4))
+        self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         clock_col.addWidget(self._date_lbl)
-        lay.addLayout(clock_col)
-        lay.addSpacing(4)
+        self._apply_clock_theme()
+        lay.addWidget(self._clock_card, alignment=Qt.AlignmentFlag.AlignVCenter)
+        lay.addSpacing(6)
         self._fs_btn = IconButton("expand", 32)
         self._fs_btn.setToolTip("Fullscreen  [F11]")
         self._fs_btn.clicked.connect(self._toggle_fullscreen)
-        lay.addWidget(self._fs_btn)
+        lay.addWidget(self._fs_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         return w
 
+    def _refresh_hud_ai_mode_badge(self) -> None:
+        if getattr(self, "_ai_mode_checking", False):
+            return
+        self._ai_mode_checking = True
+
+        def _work():
+            try:
+                from core.offline_mode import select_active_mode
+                dec = select_active_mode().to_dict()
+            except Exception as e:
+                dec = {"mode": "online", "provider": "openrouter", "reason": str(e)}
+            self._ai_mode_sig.emit(dec)
+
+        threading.Thread(target=_work, daemon=True, name="hud-ai-mode-badge").start()
+
+    def _apply_hud_ai_mode_badge(self, dec: dict) -> None:
+        self._ai_mode_checking = False
+        mode = str(dec.get("mode") or "online").lower()
+        prov = str(dec.get("provider") or "openrouter").lower()
+        reason = str(dec.get("reason") or "")
+        unavail = dec.get("unavailable_services") or []
+        status_label = str(dec.get("status_label") or "")
+        ol_running = bool(dec.get("ollama_running", False))
+        if not status_label:
+            if mode == "offline" and prov == "ollama":
+                status_label = "Ollama — Offline Ready"
+            elif ol_running:
+                status_label = "Ollama — Running"
+            elif mode == "offline":
+                status_label = "Offline — Local AI Unavailable"
+            else:
+                status_label = "Cloud — Connected"
+        if "Offline Ready" in status_label or "Running" in status_label:
+            color, border = C.GREEN, C.GREEN
+        elif "Unavailable" in status_label:
+            color, border = "#facc15", "#facc15"
+        else:
+            color, border = C.PRI, C.BORDER_B
+        tip = reason or status_label
+        if unavail:
+            tip += "\nUnavailable:\n• " + "\n• ".join(str(u) for u in unavail)
+        self._ai_mode_badge.setText(f"● {status_label}")
+        self._ai_mode_badge.setToolTip(tip)
+        self._ai_mode_badge.setStyleSheet(
+            f"color: {color}; background: {C.PRI_GHO}; border: 1px solid {border}; "
+            f"border-radius: 10px; padding: 3px 9px;"
+        )
+
+    def _apply_clock_theme(self) -> None:
+        if not hasattr(self, "_clock_card"):
+            return
+        self._clock_card.setStyleSheet(
+            f"QFrame#LiquidClockCard {{"
+            f"  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {C.PANEL2}, stop:1 {C.PANEL});"
+            f"  border: 1px solid {C.BORDER_A};"
+            f"  border-radius: 12px;"
+            f"}}"
+        )
+        self._clock_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent; border: none;")
+        self._ampm_lbl.setStyleSheet(
+            f"color: {C.PRI}; background: {C.PRI_GHO}; "
+            f"border: 1px solid {C.BORDER_A}; border-radius: 4px; padding: 1px 4px;"
+        )
+        self._date_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent; border: none;")
+
     def _tick_clock(self):
-        self._clock_lbl.setText(time.strftime("%H:%M:%S"))
-        self._date_lbl.setText(time.strftime("%a %d %b %Y"))
+        self._clock_lbl.setText(time.strftime("%I:%M:%S"))
+        if hasattr(self, "_ampm_lbl"):
+            self._ampm_lbl.setText(time.strftime("%p").upper())
+        self._date_lbl.setText(time.strftime("%a • %d %b %Y").upper())
 
     @staticmethod
     def _subtitle(display: str) -> str:
@@ -1378,26 +1505,38 @@ class MainWindow(QMainWindow):
                 if display.replace(".", "") == "JARVIS" else "Personal AI Assistant")
 
     def _fit_side_columns(self) -> None:
-        """Side columns grow with the window, within limits, so the centre keeps
-        the space a larger window was opened for."""
+        """Balanced 19% / 55% / 26% three-zone dashboard layout across desktop sizes."""
         W = self.width()
         if hasattr(self, "_left_panel"):
-            self._left_panel.setFixedWidth(max(190, min(250, int(W * 0.19))))
+            self._left_panel.setFixedWidth(max(190, min(320, int(W * 0.19))))
         if hasattr(self, "_right_panel"):
-            self._right_panel.setFixedWidth(max(290, min(400, int(W * 0.27))))
-        # The network graph is the first thing to give up its space: below this
-        # height the gauges and the task list need it more, and the rate itself
-        # is still in STATUS.
+            self._right_panel.setFixedWidth(max(280, min(460, int(W * 0.26))))
+        # The network graph yields space first on shorter viewports; rate stays in STATUS.
         if hasattr(self, "_net_panel"):
-            self._net_panel.setVisible(self.height() >= 820)
+            self._net_panel.setVisible(self.height() >= 760)
 
     def _refresh_identity_rows(self) -> None:
         """Engine and voice, read from config — on start and whenever they change."""
         try:
-            from memory.config_manager import get_provider_mode, get_voice
+            from memory.config_manager import (
+                get_pipeline, get_provider_config, get_provider_mode, get_voice,
+            )
             mode = str(get_provider_mode() or "gemini")
-            engine = "GEMINI LIVE" if mode == "gemini" else f"LOCAL {mode.upper()}"
-            voice = str(get_voice() or "--").upper()
+            if mode == "pipeline":
+                pipe = get_pipeline() or {}
+                tts_id = str(pipe.get("tts") or "")
+                engine = "PIPELINE · ELEVENLABS" if tts_id.startswith("elevenlabs") else "PIPELINE"
+                if tts_id.startswith("elevenlabs"):
+                    tcfg = get_provider_config(tts_id) or {}
+                    vname = str(tcfg.get("voice_name") or tcfg.get("voice_id") or "ELEVENLABS").upper()
+                    voice = f"{vname} (ELEVENLABS)"
+                elif tts_id:
+                    voice = tts_id.split("@")[0].upper()
+                else:
+                    voice = str(get_voice() or "--").upper()
+            else:
+                engine = "GEMINI LIVE"
+                voice = str(get_voice() or "--").upper()
         except Exception:
             engine, voice = "GEMINI LIVE", "--"
         self._engine_label = engine
@@ -1412,12 +1551,42 @@ class MainWindow(QMainWindow):
         mic = ("MIC · MUTED", "MUTED_C") if self._muted else ("MIC · LIVE", "GREEN")
         sec_lbl = getattr(self, "_security_status", "OFF")
         sec_col = "GREEN" if sec_lbl == "OWNER" else ("RED" if sec_lbl == "LOCKED" else "TEXT_DIM")
+
+        # Live OpenRouter PRIMARY / Gemini BACKUP transparency from provider_failover
+        llm_prov = "OPENROUTER"
+        llm_col = "GREEN"
+        model_short = "NEMOTRON 3.5 SUPER VL"
+        backup_lbl = "BACKUP · GEMINI READY"
+        backup_col = "PRI"
+        raw_model = ""
+        try:
+            from core.provider_failover import get_failover_status
+            fs = get_failover_status()
+            llm_prov = str(fs.get("last_provider") or "openrouter").upper()
+            raw_model = str(fs.get("last_model") or "")
+            # Friendly short label derived dynamically from actual model ID
+            short = raw_model.split("/")[-1].replace(":free", "").replace("-", " ").upper()
+            if short:
+                model_short = short[:24]
+            if fs.get("failover_active") or llm_prov == "GEMINI":
+                llm_col = "ACC"
+                backup_lbl = "FAILOVER ACTIVE"
+                backup_col = "RED"
+        except Exception:
+            pass
+
         self._status_strip.set_items([
-            (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
+            ("ENGINE · MIKEY AI", "PRI"),
+            (f"LLM · {llm_prov}", llm_col),
+            (f"MODEL · {model_short}", "TEXT_MED"),
+            (backup_lbl, backup_col),
             mic,
             (f"AUTH · {sec_lbl}", sec_col),
-            (f"PROTOCOL · {APP_PROTOCOL}", "PRI"),
         ])
+        self._status_strip.setToolTip(
+            f"Primary: OpenRouter | Backup: Gemini | "
+            f"Active provider: {llm_prov} | Model: {raw_model or model_short}"
+        )
 
     def _build_left_panel(self) -> QWidget:
         w = QWidget()
@@ -1432,7 +1601,7 @@ class MainWindow(QMainWindow):
         grid_w.setStyleSheet("background: transparent;")
         grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(2)
+        grid.setSpacing(6)
         self._g_cpu = RingGauge("CPU")
         self._g_mem = RingGauge("MEMORY")
         self._g_gpu = RingGauge("GPU")
@@ -1716,18 +1885,54 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_quick_drawer(self) -> QWidget:
-        """Floating panel under the gear: the things you set once."""
-        self._BTN_PRI, self._BTN_DIM = btn_css("primary"), btn_css("dim")
-        w = HoloPanel("SETUP", "", parent=self.centralWidget())
+        """Opaque, scrollable top-level sidebar under the gear icon so the native
+        WebGL 3D avatar can NEVER overlap navigation buttons, icons, or labels."""
+        self._BTN_PRI = self._ctrl_btn_css("dim")
+        self._BTN_DIM = self._ctrl_btn_css("dim")
+        w = HoloPanel("SETUP & TOOLS", "", parent=self, pad=10, opaque=True)
         w.setObjectName("QuickDrawer")
+        w.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         w.hide()
-        lay = w.body
-        lay.setSpacing(5)
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(24, 24)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Close Setup Sidebar")
+        close_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_MED};
+                border: 1px solid transparent; border-radius: 8px;
+                font-size: 12px; font-weight: 700; padding: 0;
+            }}
+            QPushButton:hover {{ background: {C.PANEL2}; color: {C.WHITE}; border-color: {C.ACC}; }}
+        """)
+        close_btn.clicked.connect(self._close_setup)
+        w.add_header_widget(close_btn)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+            + scroll_css()
+        )
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(2, 2, 12, 6)
+        lay.setSpacing(6)
+        scroll.setWidget(inner)
+        w.body.addWidget(scroll)
 
         def _btn(text, slot, style=None):
             b = QPushButton(text)
-            b.setFixedHeight(30)
-            b.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.2))
+            b.setFixedHeight(40)
+            b.setFont(px_font(11, QFont.Weight.DemiBold, spacing=0.6))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setStyleSheet(style or self._BTN_DIM)
             b.clicked.connect(slot)
@@ -1737,51 +1942,91 @@ class MainWindow(QMainWindow):
         _btn("◉  REMOTE CONTROL", self._open_remote, self._BTN_PRI)
         _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
         self._autostart_btn = _btn(
-            "◉  START AI ASSISTANT WITH WINDOWS: OFF", self._toggle_autostart)
+            "◉  START WITH WINDOWS: OFF", self._toggle_autostart)
         self._welcome_btn = _btn(
             "👋  WELCOME GREETING: ON", self._toggle_welcome_greeting)
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
         _btn("🛡  OWNER SECURITY", self._open_owner_security, self._BTN_PRI)
         _btn("🛠  AI DEV HUB", self._open_ai_dev_hub, self._BTN_PRI)
         _btn("🐙  GITHUB MANAGER", self._open_github_manager, self._BTN_PRI)
+        _btn("🔌  USB REPAIR ENGINE", self._open_usb_repair, self._BTN_PRI)
+        _btn("⚡  STORAGE && RAM BOOSTER", self._open_booster, self._BTN_PRI)
+        _btn("🩺  API HEALTH MONITOR", self._open_api_health, self._BTN_PRI)
+        _btn("🩹  SELF-HEALING ENGINE", self._open_self_healing, self._BTN_PRI)
+        _btn("👁  SUPER VISION", self._open_super_vision, self._BTN_PRI)
+        _btn("💼  CAREER INTELLIGENCE", self._open_career_intelligence, self._BTN_PRI)
+        _btn("💻  CODING STUDIO", self._open_coding_studio, self._BTN_PRI)
         _btn("🎭  LOAD .VRM 3D MODEL", self._pick_vrm_model)
         _btn("🎧  AUDIO DEVICES", self._open_audio_devices)
         _btn("🧠  MEMORY", self._open_memory_panel)
         _btn("🧩  PLUGINS", self._open_plugin_manager)
         _btn("⚙  PLUGIN SETTINGS", self._open_plugin_settings)
-        # The button is built here with the rest of the drawer; the panel behind
-        # it — and the whole providers package — is imported on the click. The
-        # drawer used to stutter for a measured 2.104 seconds because a state
-        # check imported openwakeword while it was being built, and adding a
-        # second thing that does that would undo the fix rather than repeat it.
-        # "&&": a single & in a button label is Qt's shortcut marker, and it
-        # was being drawn as an underscore — "ENGINE _PROVIDERS".
+        # Lazy-loaded providers dialog (kept fast on drawer open).
         _btn("🔌  ENGINE && PROVIDERS", self._open_providers)
+        lay.addStretch()
 
         w.adjustSize()
         return w
 
+    @staticmethod
+    def _ctrl_btn_css(kind: str = "dim") -> str:
+        """Unified Liquid Glass button stylesheet for Setup & Tools and Controls drawers.
+
+        Delegates to `gui.style.btn_css()` so every button shares identical rounded
+        geometry, spacing, hover/pressed states, and live `gui.theme.C` re-theming.
+        """
+        mapped = "primary" if kind == "lock" else kind
+        return btn_css(mapped, align="left")
+
     def _build_controls_drawer(self) -> QWidget:
-        """The switches that get flicked every day, in their own panel."""
-        w = HoloPanel("CONTROLS", "", parent=self.centralWidget())
-        w.setObjectName("QuickDrawer")
+        """The switches that get flicked every day, in their own opaque top-level panel
+        so it always renders crisply above the native WebGL 3D avatar and HUD layers."""
+        w = HoloPanel("CONTROLS", "", parent=self, pad=12, opaque=True)
+        w.setObjectName("ControlsDrawer")
+        w.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         w.hide()
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(22, 22)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Close Controls")
+        close_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                color: #b8d4ee;
+                border: 1px solid transparent;
+                border-radius: 3px;
+                font-size: 12px;
+                font-weight: 700;
+                padding: 0;
+            }
+            QPushButton:hover {
+                background: #183252;
+                color: #ffffff;
+                border-color: #38bdf8;
+            }
+        """)
+        close_btn.clicked.connect(self._close_controls)
+        w.add_header_widget(close_btn)
+
         lay = w.body
-        lay.setSpacing(5)
+        lay.setSpacing(6)
 
         def _row(button, style=None):
-            button.setFixedHeight(30)
-            button.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.2))
+            button.setFixedHeight(33)
+            button.setFont(px_font(11, QFont.Weight.DemiBold, spacing=0.9))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             if style:
                 button.setStyleSheet(style)
             lay.addWidget(button)
             return button
 
-        fs_btn = _row(QPushButton("⛶  FULLSCREEN  [F11]"), self._BTN_DIM)
+        fs_btn = _row(QPushButton("⛶  FULLSCREEN  [F11]"), self._ctrl_btn_css("dim"))
         fs_btn.clicked.connect(self._toggle_fullscreen)
 
-        self._brief_btn = _row(QPushButton())
+        self._brief_btn = _row(QPushButton(), self._ctrl_btn_css("dim"))
         self._brief_btn.clicked.connect(self._toggle_brief)
 
         self._wake_btn = _row(QPushButton())
@@ -1790,7 +2035,7 @@ class MainWindow(QMainWindow):
         self._wake_sleep_btn.clicked.connect(self._tap_wake_manual)
         # Neutral until the real state lands from the background warm-up.
         self._wake_btn.setText("🎙  WAKE WORD")
-        self._wake_btn.setStyleSheet(self._BTN_DIM)
+        self._wake_btn.setStyleSheet(self._ctrl_btn_css("dim"))
         self._wake_sleep_btn.hide()
 
         self._ptt_btn = _row(QPushButton())
@@ -1809,7 +2054,7 @@ class MainWindow(QMainWindow):
         self._gesture_btn.clicked.connect(self._toggle_gestures)
         self._refresh_gesture_btn()
 
-        self._lock_mikey_btn = _row(QPushButton("🔒  LOCK MIKEY"))
+        self._lock_mikey_btn = _row(QPushButton("🔒  LOCK MIKEY"), self._ctrl_btn_css("lock"))
         self._lock_mikey_btn.clicked.connect(self._lock_mikey_now)
 
         w.adjustSize()
@@ -1865,8 +2110,33 @@ class MainWindow(QMainWindow):
             self._ctrl_btn.setChecked(False)
 
     def _place_drawer(self, drawer, left: int):
-        _W = 250
+        is_quick = (drawer is getattr(self, "_quick_drawer", None))
+        _W = 316 if is_quick else (264 if drawer.isWindow() else 250)
         drawer.setFixedWidth(_W)
+        if drawer.isWindow():
+            try:
+                header_h = self._header.height() if hasattr(self, "_header") else 58
+                header_bottom = (
+                    self._header.mapToGlobal(QPoint(0, header_h)).y() + 4
+                    if hasattr(self, "_header")
+                    else self.mapToGlobal(QPoint(0, 62)).y()
+                )
+                win_left = self.mapToGlobal(QPoint(0, 0)).x()
+                win_right = win_left + self.width()
+                if is_quick:
+                    gx = win_left + 12
+                    h = max(260, self.height() - header_h - 44)
+                else:
+                    anchor_x = self._ctrl_btn.mapToGlobal(QPoint(0, 0)).x() - 8
+                    gx = max(win_left + 8, min(anchor_x, win_right - _W - 8))
+                    drawer.adjustSize()
+                    h = min(drawer.sizeHint().height(), max(220, self.height() - header_h - 44))
+            except Exception:
+                tl = self.mapToGlobal(QPoint(left, 62))
+                gx, header_bottom = tl.x(), tl.y()
+                h = max(260, self.height() - 104)
+            drawer.setGeometry(gx, header_bottom, _W, h)
+            return
         drawer.adjustSize()
         top = self._header.height() + 2 if hasattr(self, "_header") else 60
         drawer.setGeometry(left, top, _W, drawer.sizeHint().height())
@@ -1898,6 +2168,8 @@ class MainWindow(QMainWindow):
 
         self._input = QLineEdit()
         self._input.setPlaceholderText("Type a command or question…")
+        self._input.setAccessibleName("Command input")
+        self._input.setToolTip("Type a command or question and press Enter to send")
         self._input.setFont(px_font(13))
         self._input.setStyleSheet(f"""
             QLineEdit {{
@@ -1910,6 +2182,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self._input, stretch=1)
 
         send = IconButton("send", 32)
+        send.setAccessibleName("Send command")
         send.setToolTip("Send  [Enter]")
         send.clicked.connect(self._send)
         row.addWidget(send)
@@ -2374,11 +2647,40 @@ class MainWindow(QMainWindow):
             threading.Thread(target=self.on_text_command, args=(msg,), daemon=True).start()
 
     def _build_footer(self) -> QWidget:
+        from gui.splash_screen import CreatorWatermarkLabel
+        wrap = QWidget()
+        wrap.setObjectName("MainDashboardFooter")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(0, 0, 4, 0)
+        lay.setSpacing(6)
         self._status_strip = StatusStrip()
         self._status_strip.set_right(
-            "F4 MUTE   ·   F11 FULLSCREEN   ·   ESC INTERRUPT   ·   BY FATIHMAKES")
+            "F4 MUTE   ·   F11 FULLSCREEN   ·   ESC INTERRUPT")
         self._refresh_status_strip()
-        return self._status_strip
+        lay.addWidget(self._status_strip, stretch=1)
+        self._creator_watermark = CreatorWatermarkLabel(wrap)
+        show_wm = bool(_read_full_config().get("show_creator_watermark", True))
+        self._creator_watermark.setVisible(show_wm)
+        lay.addWidget(self._creator_watermark)
+        return wrap
+
+    def set_creator_watermark_visible(self, enabled: bool, *, persist: bool = True) -> None:
+        """Show/hide the dashboard-only 'By Praveen' watermark and persist setting."""
+        val = bool(enabled)
+        if hasattr(self, "_creator_watermark") and self._creator_watermark is not None:
+            self._creator_watermark.setVisible(val)
+        if persist:
+            try:
+                from memory.config_manager import update_config
+                update_config(show_creator_watermark=val)
+            except Exception:
+                pass
+
+    def create_startup_splash(self, *, reduced_motion: bool = False):
+        """Instantiate MIKEY's premium Liquid Glass startup splash screen."""
+        from gui.splash_screen import MikeySplashScreen
+        logo = Path(__file__).resolve().parent.parent / "config" / "mikey_logo.png"
+        return MikeySplashScreen(logo_path=logo, reduced_motion=reduced_motion)
 
     def _on_file_selected(self, path: str):
         self._current_file = path
@@ -2432,21 +2734,17 @@ class MainWindow(QMainWindow):
         auto   = result[2] if len(result) >= 3 else ""
         manual = result[3] if len(result) >= 4 else url
         berr   = result[4] if len(result) >= 5 else ""
+        self._close_setup()
+        self._close_controls()
         if self._remote_overlay:
             self._remote_overlay._do_close()
-        cw  = self.centralWidget()
         ow, oh = RemoteKeyOverlay._OW, RemoteKeyOverlay._OH
         ov  = RemoteKeyOverlay(url, key, auto_login_url=auto, manual_url=manual,
-                               expiry_secs=600, parent=cw,
+                               expiry_secs=600, parent=self,
                                bind_error=berr)
         ov.set_new_key_callback(self.on_remote_clicked)
-        ov.setGeometry(
-            (cw.width()  - ow) // 2,
-            (cw.height() - oh) // 2,
-            ow, oh,
-        )
         ov.closed.connect(lambda: setattr(self, '_remote_overlay', None))
-        ov.show()
+        self._elevate_and_show_modal(ov, ow, oh)
         self._remote_overlay = ov
         self._log.append_log(f"SYS: Remote key generated — manual: {manual or url}")
 
@@ -2611,7 +2909,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, '_wake_btn'):
             return
         st = self._wake_state()
-        _on, _off = btn_css("on"), btn_css("off")
+        _on, _off = self._ctrl_btn_css("on"), self._ctrl_btn_css("off")
         self._wake_btn.setEnabled(True)
         if not st["ready"]:
             self._wake_btn.setText("⬇  WAKE WORD: DOWNLOAD")
@@ -2627,6 +2925,8 @@ class MainWindow(QMainWindow):
             self._wake_btn.setText("🎙  WAKE WORD: OFF")
             self._wake_btn.setStyleSheet(_off)
             self._wake_sleep_btn.hide()
+        if hasattr(self, "_ctrl_drawer") and self._ctrl_drawer.isVisible():
+            self._position_ctrl_drawer()
 
     def _refresh_talk_btns(self):
         """Repaint the push-to-talk row from the saved setting."""
@@ -2638,7 +2938,7 @@ class MainWindow(QMainWindow):
         ptt = get_push_to_talk_enabled()
         self._ptt_btn.setText(f"🎚  PUSH-TO-TALK: {chord_label()}" if ptt
                               else "🎚  PUSH-TO-TALK: OFF")
-        self._ptt_btn.setStyleSheet(btn_css("on" if ptt else "off"))
+        self._ptt_btn.setStyleSheet(self._ctrl_btn_css("on" if ptt else "off"))
         self._ptt_btn.setToolTip(
             "Microphone stays closed until you hold the key — nothing is sent "
             "while you are not holding it." if ptt
@@ -2651,7 +2951,7 @@ class MainWindow(QMainWindow):
         # between two things, not a switch with a disabled side.
         self._hud_btn.setText("🎭  HUD: 3D AVATAR" if face
                               else "◉  HUD: REACTOR CORE")
-        self._hud_btn.setStyleSheet(btn_css("choice"))
+        self._hud_btn.setStyleSheet(self._ctrl_btn_css("choice"))
         self._hud_btn.setToolTip(
             "MIKEY's interactive 3D VRM avatar with expressions, gestures & lip-sync. "
             "Tap to switch to the 3-D reactor core."
@@ -2691,7 +2991,7 @@ class MainWindow(QMainWindow):
         from memory.config_manager import get_gestures_enabled
         on = get_gestures_enabled()
         self._gesture_btn.setText("✋  HAND GESTURES: ON" if on else "✋  HAND GESTURES: OFF")
-        self._gesture_btn.setStyleSheet(btn_css("on" if on else "off"))
+        self._gesture_btn.setStyleSheet(self._ctrl_btn_css("on" if on else "off"))
         self._gesture_btn.setToolTip(
             "Webcam MediaPipe Hands gesture recognition (opt-in only)."
         )
@@ -2730,7 +3030,7 @@ class MainWindow(QMainWindow):
         from memory.config_manager import get_preferred_language
         lang = get_preferred_language()
         self._lang_btn.setText(f"🌐  LANGUAGE: {lang.upper()}")
-        self._lang_btn.setStyleSheet(btn_css("choice"))
+        self._lang_btn.setStyleSheet(self._ctrl_btn_css("choice"))
         self._lang_btn.setToolTip(
             "Preferred conversation language (Tanglish / English / Tamil / Auto). "
             "Tap to switch."
@@ -2854,30 +3154,28 @@ class MainWindow(QMainWindow):
         if not hasattr(self, '_brief_btn'):
             return
         self._brief_btn.setText("☀  MORNING BRIEF: ON" if enabled else "☀  MORNING BRIEF: OFF")
-        self._brief_btn.setStyleSheet(btn_css("on" if enabled else "off"))
+        self._brief_btn.setStyleSheet(self._ctrl_btn_css("on" if enabled else "off"))
 
     def _open_customize(self):
+        self._close_setup()
+        self._close_controls()
         cfg = _read_full_config()
-        if self._customize_overlay:
-            self._customize_overlay.hide()
-        cw = self.centralWidget()
+        if self._customize_overlay and self._customize_overlay.isVisible():
+            self._customize_overlay.raise_()
+            self._customize_overlay.activateWindow()
+            return
         ov = CustomizeOverlay(
             cfg.get("assistant_name", "MIKEY") or "MIKEY",
             cfg.get("user_name", ""),
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
-            parent=cw,
-        )
-        ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
-        oh = min(oh, cw.height() - 16)
-        ov.setGeometry(
-            (cw.width()  - ow) // 2,
-            (cw.height() - oh) // 2,
-            ow, oh,
+            bool(cfg.get("show_creator_watermark", True)),
+            parent=self,
         )
         ov.on_preview = self._preview_ui_color
+        ov.watermark_changed.connect(self.set_creator_watermark_visible)
         ov.saved.connect(self._apply_name_update)
-        ov.show()
+        self._elevate_and_show_modal(ov, CustomizeOverlay._OW, CustomizeOverlay._OH)
         self._customize_overlay = ov
 
     def _preview_ui_color(self, hex_color: str):
@@ -2885,13 +3183,16 @@ class MainWindow(QMainWindow):
         old = current_palette()
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
+            self._apply_clock_theme()
+            if hasattr(self, "_creator_watermark") and self._creator_watermark is not None:
+                self._creator_watermark.apply_theme()
 
     def _apply_name_update(self, name: str, user_name: str, ui_color: str = "",
                            voice: str = ""):
         """Update all name/theme-dependent UI elements and persist to config."""
         self._assistant_name = name.strip() or "MIKEY"
         display = self._assistant_name.upper()
-        self.setWindowTitle(f"{display} — {APP_VERSION}")
+        self.setWindowTitle(f"{display} AI Assistant")
         self._title_lbl.setText(display)
         self._title_lbl.setToolTip(self._subtitle(display))
         self._log._ai_name_lc = self._assistant_name.lower()
@@ -2903,6 +3204,7 @@ class MainWindow(QMainWindow):
             if apply_ui_accent(ui_color):
                 # Live-paint the whole interface (panels, buttons, borders, HUD)
                 retheme_all_widgets(old, current_palette())
+                self._apply_clock_theme()
                 color_changed = old["PRI"] != C.PRI
 
         # Voice change → persist and, if it actually changed, rebuild the Live
@@ -2933,17 +3235,57 @@ class MainWindow(QMainWindow):
         if voice_changed and self.on_voice_change:
             self.on_voice_change()
 
-    def _centre_overlay(self, ov) -> None:
-        """Place a floating overlay in the middle of the HUD and show it."""
-        cw = self.centralWidget()
+    def _elevate_and_show_modal(self, ov, width: int | None = None, height: int | None = None) -> None:
+        """Promote any overlay widget into a top-level opaque modal so the
+        native WebGL VRM 3D anime avatar can NEVER render above it.
+        Automatically hides self.hud while open and restores it on hide/close."""
+        from PyQt6.QtCore import QEvent, QObject
+
+        active = getattr(self, "_active_elevated_modals", None)
+        if active is None:
+            active = set()
+            self._active_elevated_modals = active
+
+        ov.setParent(self)
+        ov.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        ov.setWindowModality(Qt.WindowModality.ApplicationModal)
+        ov.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        ov.setAutoFillBackground(True)
+
         ov.adjustSize()
-        ov.setGeometry(
-            max(0, (cw.width()  - ov.width())  // 2),
-            max(0, (cw.height() - ov.height()) // 2),
-            ov.width(), ov.height(),
-        )
+        win_w = max(420, self.width())
+        win_h = max(420, self.height())
+        ow = min(int(width or ov.width() or 520), max(340, win_w - 28))
+        oh = min(int(height or ov.height() or 420), max(280, win_h - 28))
+        tl = self.mapToGlobal(QPoint(0, 0))
+        ov.setGeometry(tl.x() + (win_w - ow) // 2, tl.y() + (win_h - oh) // 2, ow, oh)
+
+        class _Restorer(QObject):
+            def __init__(self, mw, target):
+                super().__init__(target)
+                self._mw, self._target = mw, target
+            def eventFilter(self, obj, ev):
+                if obj is self._target and ev.type() in (QEvent.Type.Hide, QEvent.Type.Close):
+                    try:
+                        self._mw._active_elevated_modals.discard(self._target)
+                        self._mw._set_avatar_visible_for_security(True)
+                    except Exception:
+                        pass
+                return False
+
+        filt = _Restorer(self, ov)
+        ov._hud_restorer = filt
+        ov.installEventFilter(filt)
+
+        active.add(ov)
+        self._set_avatar_visible_for_security(False)
         ov.show()
         ov.raise_()
+        ov.activateWindow()
+
+    def _centre_overlay(self, ov) -> None:
+        """Place a floating overlay as a top-level opaque modal centered over MIKEY."""
+        self._elevate_and_show_modal(ov)
 
     # ── Audio devices ────────────────────────────────────────────────────────
 
@@ -2960,15 +3302,30 @@ class MainWindow(QMainWindow):
 
     # ── Engine & providers ───────────────────────────────────────────────────
 
-    def _open_providers(self):
-        """Open the engine panel. Everything it needs is imported on this call.
+    def _on_providers_closed(self):
+        ov = getattr(self, "_providers_overlay", None)
+        self._providers_overlay = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
 
-        A failure here must not take the drawer with it — the folder can be
-        deleted, which is the point of it being a folder, and the honest answer
-        to that is a line in the log rather than a traceback.
+    def _open_providers(self):
+        """Open the engine panel as a single-instance top-level opaque modal.
+
+        Hides the native WebGL 3D avatar while open so MY OWN SETUP and its
+        configuration controls are never obscured, and restores it on close.
         """
+        self._close_setup()
+        self._close_controls()
+        existing = getattr(self, "_providers_overlay", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 800, 680)
+            existing.raise_()
+            existing.activateWindow()
+            return
         try:
-            ov = ProvidersOverlay(parent=self.centralWidget())
+            ov = ProvidersOverlay(parent=self)
         except ImportError:
             self._log.append_log(
                 "SYS: The providers folder is not installed — "
@@ -2978,8 +3335,13 @@ class MainWindow(QMainWindow):
             self._log.append_log(f"SYS: Provider settings unavailable: {e}")
             return
         ov.changed.connect(self._on_providers_applied)
-        self._centre_overlay(ov)
+        ov.closed.connect(self._on_providers_closed)
         self._providers_overlay = ov        # keep a reference so it isn't GC'd
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 800, 680)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
 
     def _on_providers_applied(self):
         """Rebuild the session so the new engine takes over.
@@ -3028,32 +3390,19 @@ class MainWindow(QMainWindow):
             self._log.append_log(f"ERR: Confirmation failed — {e}")
 
     def _open_plugin_manager(self):
+        self._close_setup()
+        self._close_controls()
         plugins = self.get_plugins() if self.get_plugins else []
-        cw = self.centralWidget()
-        ov = PluginManagerOverlay(plugins, parent=cw)
-        ov.adjustSize()
-        ov.setGeometry(
-            (cw.width()  - ov.width())  // 2,
-            (cw.height() - ov.height()) // 2,
-            ov.width(), ov.height(),
-        )
-        ov.show()
-        ov.raise_()
+        ov = PluginManagerOverlay(plugins, parent=self)
+        self._elevate_and_show_modal(ov)
         self._plugin_manager_overlay = ov   # keep a reference so it isn't GC'd
 
     def _open_plugin_settings(self):
+        self._close_setup()
+        self._close_controls()
         sections = self.get_plugin_settings() if self.get_plugin_settings else []
-        cw = self.centralWidget()
-        ov = PluginSettingsOverlay(sections, parent=cw)
-        ow = PluginSettingsOverlay._OW
-        oh = min(560, cw.height() - 16)
-        ov.setGeometry(
-            (cw.width()  - ow) // 2,
-            (cw.height() - oh) // 2,
-            ow, oh,
-        )
-        ov.show()
-        ov.raise_()
+        ov = PluginSettingsOverlay(sections, parent=self)
+        self._elevate_and_show_modal(ov, PluginSettingsOverlay._OW, 560)
         self._plugin_settings_overlay = ov   # keep a reference so it isn't GC'd
 
     # ── Owner-Only Security & Authentication ─────────────────────────────────
@@ -3093,7 +3442,14 @@ class MainWindow(QMainWindow):
             settings_open = getattr(self, "_sec_settings_overlay", None) is not None
             hub_open = getattr(self, "_dev_hub_dialog", None) is not None
             gh_open = getattr(self, "_github_dialog", None) is not None
-            if not lock_open and not settings_open and not hub_open and not gh_open:
+            usb_open = getattr(self, "_usb_dialog", None) is not None
+            boost_open = getattr(self, "_booster_dialog", None) is not None
+            api_health_open = getattr(self, "_api_health_dialog", None) is not None
+            heal_open = getattr(self, "_self_healing_dialog", None) is not None
+            sv_open = getattr(self, "_super_vision_dialog", None) is not None
+            prov_open = getattr(self, "_providers_overlay", None) is not None
+            other_open = bool(getattr(self, "_active_elevated_modals", ()))
+            if not lock_open and not settings_open and not hub_open and not gh_open and not usb_open and not boost_open and not api_health_open and not heal_open and not sv_open and not prov_open and not other_open:
                 if getattr(self, "_sec_hid_hud", False):
                     hud.show()
                 self._sec_hid_hud = False
@@ -3283,7 +3639,234 @@ class MainWindow(QMainWindow):
         ov.raise_()
         ov.activateWindow()
 
-    # ── Clipboard intelligence ───────────────────────────────────────────────────
+    # ── USB Master Repair & Data Recovery Engine ─────────────────────────────
+
+    def _get_usb_repair_engine(self):
+        eng = getattr(self, "usb_repair_engine", None)
+        if eng is None:
+            from core.usb_repair import USBRepairEngine
+            eng = USBRepairEngine(owner_security=self._get_owner_security())
+            self.usb_repair_engine = eng
+        return eng
+
+    def _on_usb_repair_closed(self):
+        ov = getattr(self, "_usb_dialog", None)
+        self._usb_dialog = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
+
+    def _open_usb_repair(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access USB Repair Engine.")
+            return
+        existing = getattr(self, "_usb_dialog", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 820, 620)
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.usb_repair_ui import USBRepairDialog
+        ov = USBRepairDialog(self._get_usb_repair_engine(), parent=self)
+        ov.closed.connect(self._on_usb_repair_closed)
+        self._usb_dialog = ov
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 820, 620)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    # ── USB Turbo Storage & RAM Optimization Engine ──────────────────────────
+
+    def _get_booster(self):
+        b = getattr(self, "storage_ram_booster", None)
+        if b is None:
+            from core.storage_ram_booster import StorageRAMBooster
+            b = StorageRAMBooster(
+                owner_security=self._get_owner_security(),
+                ai_dev_hub=getattr(self, "ai_dev_hub", None),
+            )
+            self.storage_ram_booster = b
+        return b
+
+    def _on_booster_closed(self):
+        ov = getattr(self, "_booster_dialog", None)
+        self._booster_dialog = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
+
+    def _open_booster(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access Storage & RAM Booster.")
+            return
+        existing = getattr(self, "_booster_dialog", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 820, 560)
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.booster_ui import BoosterDialog
+        ov = BoosterDialog(self._get_booster(), parent=self)
+        ov.closed.connect(self._on_booster_closed)
+        self._booster_dialog = ov
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 820, 560)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    # ── API Health, Expiry & Failure Monitor ─────────────────────────────────
+
+    def set_api_health_monitor(self, monitor):
+        self.api_health_monitor = monitor
+
+    def _get_api_health_monitor(self):
+        m = getattr(self, "api_health_monitor", None)
+        if m is None:
+            from core.api_health_monitor import APIHealthMonitor
+            m = APIHealthMonitor(on_alert=lambda a: self.write_log(a.get("message", "")))
+            self.api_health_monitor = m
+        return m
+
+    def _on_api_health_closed(self):
+        ov = getattr(self, "_api_health_dialog", None)
+        self._api_health_dialog = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
+
+    def _open_api_health(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access API Health Monitor.")
+            return
+        existing = getattr(self, "_api_health_dialog", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 860, 580)
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.api_health_ui import APIHealthDialog
+        ov = APIHealthDialog(self._get_api_health_monitor(), parent=self)
+        ov.closed.connect(self._on_api_health_closed)
+        self._api_health_dialog = ov
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 860, 580)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    # ── Autonomous Self-Healing & Maintenance Engine ─────────────────────────
+
+    def _on_self_healing_closed(self):
+        ov = getattr(self, "_self_healing_dialog", None)
+        self._self_healing_dialog = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
+
+    def _open_self_healing(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access Self-Healing Engine.")
+            return
+        existing = getattr(self, "_self_healing_dialog", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 860, 580)
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.self_healing_ui import SelfHealingDialog
+        ov = SelfHealingDialog(parent=self)
+        ov.closed.connect(self._on_self_healing_closed)
+        self._self_healing_dialog = ov
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 860, 580)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    # ── Super Vision Control Center ──────────────────────────────────────────
+
+    def _on_super_vision_closed(self):
+        ov = getattr(self, "_super_vision_dialog", None)
+        self._super_vision_dialog = None
+        if ov is not None:
+            ov.hide()
+            ov.deleteLater()
+        self._set_avatar_visible_for_security(True)
+
+    def _open_super_vision(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access Super Vision.")
+            return
+        existing = getattr(self, "_super_vision_dialog", None)
+        if existing is not None and existing.isVisible():
+            self._center_security_dialog(existing, 920, 620)
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.super_vision_ui import SuperVisionDialog
+        ov = SuperVisionDialog(owner_security=sec, parent=self)
+        ov.closed.connect(self._on_super_vision_closed)
+        self._super_vision_dialog = ov
+        self._set_avatar_visible_for_security(False)
+        self._center_security_dialog(ov, 920, 620)
+        ov.show()
+        ov.raise_()
+        ov.activateWindow()
+
+    def _open_career_intelligence(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access Career Intelligence.")
+            return
+        existing = getattr(self, "_career_dialog", None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.career_ui import CareerIntelligenceDialog
+        ov = CareerIntelligenceDialog(parent=self)
+        self._career_dialog = ov
+        self._elevate_and_show_modal(ov, 780, 620)
+
+    def _open_coding_studio(self):
+        self._close_setup()
+        self._close_controls()
+        sec = self._get_owner_security()
+        if sec.is_configured() and sec.is_locked():
+            self._show_security_lock("Unlock with Owner PIN to access Coding Studio.")
+            return
+        existing = getattr(self, "_coding_studio_dialog", None)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        from gui.coding_studio_ui import CodingStudioDialog
+        ov = CodingStudioDialog(parent=self)
+        self._coding_studio_dialog = ov
+        self._elevate_and_show_modal(ov, 1120, 720)
 
     def _on_clipboard_changed(self):
         try:
@@ -3299,10 +3882,11 @@ class MainWindow(QMainWindow):
 
     def _position_clipboard_panel(self):
         cw = self.centralWidget()
-        pw = ClipboardPanel._W
+        pw = min(ClipboardPanel._W, max(260, cw.width() - 40))
         ph = self._clipboard_panel.sizeHint().height() or ClipboardPanel._H
         x = (cw.width() - pw) // 2
-        y = cw.height() - ph - 6
+        # Anchor cleanly above the footer status bar so shortcuts remain unobstructed
+        y = max(72, cw.height() - ph - 38)
         self._clipboard_panel.setGeometry(x, y, pw, ph)
         self._clipboard_panel.raise_()
 
@@ -3402,7 +3986,7 @@ class MainWindow(QMainWindow):
             self._overlay.hide()
             self._overlay = None
         self._apply_state("LISTENING")
-        self._assistant_name = _read_full_config().get("assistant_name", "JARVIS") or "JARVIS"
+        self._assistant_name = _read_full_config().get("assistant_name", "MIKEY") or "MIKEY"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
 
 

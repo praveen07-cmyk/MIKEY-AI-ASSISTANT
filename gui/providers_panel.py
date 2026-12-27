@@ -27,7 +27,7 @@ from PyQt6.QtGui import (
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QSlider,
@@ -44,8 +44,12 @@ from gui.overlays import (
 from gui.style import hud_font
 
 
-class ProvidersOverlay(_HudOverlay):
+class ProvidersOverlay(QDialog):
     """Choose what runs the assistant: Gemini Live, or your own stack.
+
+    Implemented as a frameless top-level opaque QDialog so native WebGL
+    surfaces (the 3D VRM anime character QWebEngineView) can NEVER paint over
+    MY OWN SETUP or its configuration controls.
 
     WHAT THE FIRST VERSION GOT WRONG, AND WHY IT IS WORTH WRITING DOWN
         It listed the PROVIDERS, and a provider here covers thirteen services at
@@ -83,6 +87,7 @@ class ProvidersOverlay(_HudOverlay):
     """
 
     changed = pyqtSignal()          # emitted on APPLY when the engine moved
+    closed = pyqtSignal()           # emitted when dismissed/applied so HUD restores
     # Emitted from a worker thread when something the machine had to be asked
     # for — the installed voices — has arrived. A signal rather than a direct
     # call because the worker must not touch a widget.
@@ -102,6 +107,16 @@ class ProvidersOverlay(_HudOverlay):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._closing_emitted = False
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAutoFillBackground(True)
+        self.setObjectName("ProvidersOverlay")
+        self.setStyleSheet(
+            f"#ProvidersOverlay {{ background: {C.PANEL}; "
+            f"border: 2px solid {C.BORDER_B}; border-radius: 10px; }}"
+        )
         # Imported HERE, on the click — never at startup. See the class docstring.
         from memory.config_manager import (get_coding_provider, get_pipeline,
                                            get_provider_config,
@@ -144,9 +159,10 @@ class ProvidersOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ProvidersOverlay {{
-                background: rgba(0, 6, 10, 249);
-                border: 1px solid {C.BORDER_B};
-                border-radius: 8px;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 #0d2240, stop:0.16 #08182e, stop:1 #050f1f);
+                border: 1.5px solid #00e5ff;
+                border-radius: 10px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -184,8 +200,8 @@ class ProvidersOverlay(_HudOverlay):
             "Your choice of hearing, thinking and speaking. Can run entirely on "
             "this computer, with nothing leaving it. Slower: 1.5 to 4 seconds.",
             "pipeline")
-        cards.addWidget(self._card_gemini)
-        cards.addWidget(self._card_local)
+        cards.addWidget(self._card_gemini, 1)
+        cards.addWidget(self._card_local, 1)
         outer.addLayout(cards)
 
         # ── Body ────────────────────────────────────────────────────────────
@@ -200,8 +216,8 @@ class ProvidersOverlay(_HudOverlay):
             f"border-radius: 4px; min-height: 30px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
             "QScrollBar::add-page, QScrollBar::sub-page { background: none; }")
-        self._scroll.setMinimumHeight(230)
-        self._scroll.setMaximumHeight(360)
+        self._scroll.setMinimumHeight(240)
+        self._scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         outer.addWidget(self._scroll, 1)
 
         self._body = QWidget()
@@ -252,7 +268,7 @@ class ProvidersOverlay(_HudOverlay):
                 border: 1px solid {C.BORDER}; border-radius: 4px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
-        close.clicked.connect(self.hide)
+        close.clicked.connect(self._close_panel)
         row.addWidget(close, 1)
         outer.addLayout(row)
         self._refresh_cards()
@@ -261,28 +277,57 @@ class ProvidersOverlay(_HudOverlay):
     def _mode_card(self, title: str, body: str, value: str) -> QPushButton:
         b = QPushButton()
         b.setCheckable(True)
-        b.setMinimumHeight(84)
+        b.setMinimumHeight(90)
+        b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setText(f"{title}\n\n{body}")
         b.setFont(hud_font(7))
         b.clicked.connect(lambda _=0, v=value: self._set_mode(v))
         b.setProperty("modeValue", value)
+        b.setProperty("baseTitle", title)
+        b.setProperty("baseBody", body)
         return b
 
     def _refresh_cards(self) -> None:
         for card in (self._card_gemini, self._card_local):
             on = card.property("modeValue") == self._mode
             card.setChecked(on)
+            title = str(card.property("baseTitle") or "")
+            body = str(card.property("baseBody") or "")
+            prefix = "✓  " if on else ""
+            card.setText(f"{prefix}{title}\n\n{body}")
+            border = f"2px solid {C.ACC}" if on else f"1px solid {C.BORDER}"
+            bg = C.PRI_GHO if on else C.DARK
+            fg = C.WHITE if on else C.TEXT_DIM
             card.setStyleSheet(f"""
                 QPushButton {{
-                    text-align: left; padding: 10px 12px;
-                    background: {C.PRI_GHO if on else 'transparent'};
-                    color: {C.TEXT if on else C.TEXT_DIM};
-                    border: 1px solid {C.PRI_DIM if on else C.BORDER};
-                    border-radius: 5px;
+                    text-align: left; padding: 12px 14px;
+                    background: {bg};
+                    color: {fg};
+                    border: {border};
+                    border-radius: 7px;
                 }}
-                QPushButton:hover {{ border-color: {C.BORDER_B}; }}
+                QPushButton:hover {{ border-color: {C.ACC}; color: {C.TEXT}; }}
+                QPushButton:focus {{ border: 2px solid {C.ACC}; }}
             """)
+
+    def _close_panel(self) -> None:
+        if not self._closing_emitted:
+            self._closing_emitted = True
+            self.closed.emit()
+        self.accept()
+
+    def closeEvent(self, event) -> None:
+        if not self._closing_emitted:
+            self._closing_emitted = True
+            self.closed.emit()
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self._close_panel()
+            return
+        super().keyPressEvent(event)
 
     def _on_live_ready(self) -> None:
         """A machine-supplied list has arrived — redraw once so it appears."""
@@ -1154,7 +1199,7 @@ class ProvidersOverlay(_HudOverlay):
         except Exception:
             pass
 
-        self.hide()
+        self._close_panel()
         # Background-request and coding settings take effect on the next call
         # with no reconnect. Only the conversation engine needs the session
         # rebuilt — and it does whenever anything it was BUILT from changed.
